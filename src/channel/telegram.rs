@@ -179,7 +179,8 @@ impl TelegramChannel {
             "tg",
             format!(
                 "Telegram 初始化：bot_id={}，白名单 {} 个用户（{}）",
-                json["bot_id"].as_i64().unwrap_or(0),
+                // bot id 就是 token 冒号前那段，不必单独配置
+                token.split(':').next().unwrap_or_default(),
                 allow_user_ids.len(),
                 allow_user_ids.join(",")
             ),

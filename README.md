@@ -47,7 +47,6 @@
     "token": "1234567890:ABCdefGHIJKlmNop...",
     "allow_user_id": [123456789],
     "base_url": "https://api.telegram.org/bot",
-    "bot_id": 0
   }
 }
 ```
@@ -57,7 +56,6 @@
 | `token` | **必填**，@BotFather 获取 |
 | `allow_user_id` | **必填**，允许使用机器人的 Telegram 用户 ID 列表，如 `[123456789, 987654321]`（白名单，其他人会被拒绝并回显其 ID；也兼容旧的单个数字写法） |
 | `base_url` | Bot API 地址，默认官方地址；自建网关可改 |
-| `bot_id` | 预留，当前未使用 |
 
 Bot 菜单里的指令不通过配置文件下发，硬编码在 `src/channel/telegram.rs` 的 `COMMANDS` 常量里（顺序即客户端显示顺序）。
 

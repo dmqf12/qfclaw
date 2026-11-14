@@ -1,7 +1,6 @@
 {
   "telegram": {
       "token": "",
-      "bot_id": 0,
       "allow_user_id": [],
       "base_url": "https://api.telegram.org/bot"
   }
