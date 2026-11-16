@@ -707,7 +707,9 @@ fn media_method(path: &str) -> (&'static str, &'static str) {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "bmp" | "webp" => ("sendPhoto", "photo"),
+        "jpg" | "jpeg" | "png" | "bmp" => ("sendPhoto", "photo"),
+        // webp 走 sendPhoto 会被 Telegram 转成 jpg（动画与透明都丢），用文档方式原样发送
+        "webp" => ("sendDocument", "document"),
         "gif" => ("sendAnimation", "animation"),
         "mp4" | "mov" | "mkv" | "webm" | "avi" => ("sendVideo", "video"),
         "mp3" | "m4a" | "ogg" | "opus" | "wav" | "flac" | "aac" => ("sendAudio", "audio"),
