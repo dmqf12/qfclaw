@@ -807,6 +807,23 @@ fn media_files(message: &Value) -> Vec<PendingFile> {
             kind: "图片",
         }];
     }
+    // 贴纸：静态 webp 可直接看图，动态（.tgs）与视频（.webm）只存文件
+    if let Some(node) = message.get("sticker").filter(|node| node.is_object())
+        && let Some(file_id) = node["file_id"].as_str()
+    {
+        let (name, kind) = if node["is_animated"].as_bool() == Some(true) {
+            ("sticker.tgs", "动态贴纸")
+        } else if node["is_video"].as_bool() == Some(true) {
+            ("sticker.webm", "视频贴纸")
+        } else {
+            ("sticker.webp", "贴纸")
+        };
+        return vec![PendingFile {
+            file_id: file_id.to_string(),
+            name: name.to_string(),
+            kind,
+        }];
+    }
     let kinds = [
         ("document", "file", "文件"),
         ("animation", "animation.gif", "动图"),
