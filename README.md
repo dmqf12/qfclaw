@@ -30,7 +30,7 @@
 │   ├── extra.md           # 人设：额外补充提示词（可留空）
 │   └── telegram/
 │       └── file_id.json   # 发送文件的 file_id 缓存（自动生成）
-├── messages/              # 会话文件，一个对话一个文件
+├── messages/              # 会话文件，一个对话一个文件（含 memory/ 长期记忆）
 ├── files/                 # 用户发来的附件（启动时清空）
 ├── workspace/             # 进程工作目录，工具的根目录
 │   └── SKILL.md           # 技能索引
@@ -176,6 +176,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 | `subagent` | 把自包含的子任务交给子代理独立完成，返回结论 |
 | `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`context` 设置上下文阈值、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
 | `view_image` | 查看本地或网络图片，图片内容进入上下文 |
+| `memory` | 管理长期记忆：`add` 添加并返回 id、`get` 按 id 或 `all` 读取、`delete` 删除 |
 
 工具的输出会被截断到最新 8000 字符，避免占用过多上下文。
 

@@ -5,6 +5,7 @@
 
 pub mod exec;
 pub mod file;
+mod memory;
 pub mod send;
 pub mod subagent;
 pub mod task;
@@ -176,6 +177,7 @@ impl ToolRegistry {
                 Box::new(subagent::SubagentTool),
                 Box::new(subagent::OpSubagentTool),
                 Box::new(view_image::ViewImageTool),
+                Box::new(memory::MemoryTool),
             ],
         }
     }
