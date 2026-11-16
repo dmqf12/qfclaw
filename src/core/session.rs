@@ -161,6 +161,9 @@ fn read_chat_doc(chat: &str) -> Value {
     if !doc["memory"].is_string() {
         doc["memory"] = json!("");
     }
+    if !doc["memory_snapshot"].is_string() {
+        doc["memory_snapshot"] = json!("");
+    }
     doc
 }
 
@@ -232,6 +235,9 @@ pub fn apply_compact(chat: &str, memory: &str, messages: &[Value]) -> Result<()>
     }
     doc["memory"] = json!(memory);
     doc["messages"] = json!(messages);
+    // 长期记忆只在压缩时并入 system prompt：压缩本来就会重建上下文，
+    // 顺带刷新快照不会额外破坏缓存
+    doc["memory_snapshot"] = json!(crate::core::memory::render_all(chat));
     write_json(&messages_path(chat), &doc)?;
     update_info(chat, |info| info["usage"] = Value::Null)
 }
@@ -256,6 +262,14 @@ fn archive(chat: &str, doc: &Value, summary: &str) -> Result<String> {
     });
     write_json(&path, &snapshot)?;
     Ok(path)
+}
+
+/// 长期记忆快照：只在压缩上下文时刷新，避免 system prompt 每轮变化破坏缓存。
+pub fn memory_snapshot(chat: &str) -> String {
+    read_chat_doc(chat)["memory_snapshot"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// 对话概览：`(标题, 最近一次请求的总 token)`。

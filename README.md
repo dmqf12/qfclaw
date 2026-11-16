@@ -176,7 +176,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 | `subagent` | 把自包含的子任务交给子代理独立完成，返回结论 |
 | `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`context` 设置上下文阈值、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
 | `view_image` | 查看本地或网络图片，图片内容进入上下文 |
-| `memory` | 管理长期记忆：`add` 添加并返回 id、`get` 按 id 或 `all` 读取、`delete` 删除 |
+| `memory` | 管理长期记忆：`add` 添加并返回 id、`get` 按 id 或 `all` 读取、`delete` 删除。记忆存 `messages/memory/<会话键>.json`，**要等下次压缩上下文才并入 system prompt**（保证平时 system prompt 稳定、复用缓存） |
 
 工具的输出会被截断到最新 8000 字符，避免占用过多上下文。
 

@@ -159,10 +159,17 @@ pub fn build_base_prompt() -> String {
 pub fn build_system_prompt(chat: &str) -> String {
     let mut prompt = build_base_prompt();
 
+    // 压缩摘要（历史记忆）
     let memory = session::memory(chat);
     if !memory.trim().is_empty() {
         prompt.push_str("\n\n## 历史记忆\n");
         prompt.push_str(memory.trim());
+    }
+    // 长期记忆快照：只在压缩时刷新，平时保持稳定以复用上下文缓存
+    let snapshot = session::memory_snapshot(chat);
+    if !snapshot.trim().is_empty() {
+        prompt.push_str("\n\n## 长期记忆\n");
+        prompt.push_str(snapshot.trim());
     }
     prompt
 }

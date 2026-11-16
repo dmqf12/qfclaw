@@ -101,6 +101,22 @@ pub fn add(chat: &str, content: &str) -> Result<String> {
     Ok(id)
 }
 
+/// 把所有记忆渲染成一段文本，供压缩时写入系统提示快照；无记忆返回空串。
+pub fn render_all(chat: &str) -> String {
+    let doc = load(chat);
+    let items = doc["items"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    for item in items {
+        let content = item["content"].as_str().unwrap_or_default().trim();
+        if content.is_empty() {
+            continue;
+        }
+        let id = item["id"].as_str().unwrap_or_default();
+        out.push_str(&format!("- [{id}] {content}\n"));
+    }
+    out.trim_end().to_string()
+}
+
 /// 按 id 取回记忆；`all` 表示全部。
 pub fn get(chat: &str, ids: &str) -> Result<String> {
     let doc = load(chat);
