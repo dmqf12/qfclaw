@@ -85,6 +85,7 @@ Bot 菜单里的指令不通过配置文件下发，硬编码在 `src/channel/te
 | `config.reasoning` | 推理模式：`enabled` / `adaptive` / `disabled`，由 `/reasoning` 按钮修改 |
 | `config.show_reasoning` | 由 `/reasoning` 按钮写入，当前版本未使用 |
 | `config.context_window` | 上下文压缩阈值（token），默认 `800000`。上次请求的 `usage.total_tokens` 超过它就自动压缩；可用 `/context` 修改 |
+| `config.subagent_context_window` | 子代理的上下文压缩阈值（token），默认 `0` 表示沿用 `context_window`；也可用 `op_subagent` 的 `context` 给单个子代理单独设置 |
 | `config.stream` | 预留，当前未使用 |
 
 ### 人设文件
@@ -173,7 +174,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 | `edit_file` | 精确替换文件中的一段文本，`old_string` 必须唯一 |
 | `send_file` | 发送图片（≤10MB）/ 其他文件（≤50MB） |
 | `subagent` | 把自包含的子任务交给子代理独立完成，返回结论 |
-| `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
+| `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`context` 设置上下文阈值、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
 | `view_image` | 查看本地或网络图片，图片内容进入上下文 |
 
 工具的输出会被截断到最新 8000 字符，避免占用过多上下文。
@@ -198,7 +199,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 - 子代理不向用户发消息，工具进度静默；`send_file` 不可用
 - 子代理内部不能再调用 `subagent`（禁止嵌套）
 - 同一 `id` 串行执行；`/stop` 或超时只会让它转入后台继续运行，不会中断任务
-- 转后台后可用 `op_subagent`：`list` 列出本会话全部子代理、`status` 看状态（运行中/空闲、消息数、记忆字数、用量、最后活动时间）、`get_msg` 取回结果、`kill` 结束运行、`clear` 删除对话文件
+- 转后台后可用 `op_subagent`：`list` 列出本会话全部子代理、`status` 看状态（运行中/空闲、消息数、记忆字数、上下文用量与百分比、最后活动时间）、`context` 单独设置该子代理的上下文压缩阈值、`get_msg` 取回结果、`kill` 结束运行、`clear` 删除对话文件
 
 ## 图片查看
 

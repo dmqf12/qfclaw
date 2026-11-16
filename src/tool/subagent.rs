@@ -87,7 +87,7 @@ impl Tool for OpSubagentTool {
             "type": "function",
             "function": {
                 "name": "op_subagent",
-                "description": "查看与管理子代理，不用于和子代理对话。list 列出本会话全部子代理及运行状态；status 查看某个子代理的详细状态（是否运行中、消息数、记忆字数、用量、最后活动时间）；get_msg 拉取最新一条消息；kill 结束正在运行的任务（对话上下文保留，之后仍可用相同 id 继续）；clear 删除对话文件（先结束运行）。只是想追加消息或让子代理继续时，不要用本工具，直接调用 subagent 并复用相同 id。",
+                "description": "查看与管理子代理，不用于和子代理对话。list 列出本会话全部子代理及运行状态；status 查看某个子代理的详细状态（是否运行中、消息数、记忆字数、上下文用量、最后活动时间）；context 设置该子代理的上下文压缩阈值；get_msg 拉取最新一条消息；kill 结束正在运行的任务（对话上下文保留，之后仍可用相同 id 继续）；clear 删除对话文件（先结束运行）。只是想追加消息或让子代理继续时，不要用本工具，直接调用 subagent 并复用相同 id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -97,8 +97,12 @@ impl Tool for OpSubagentTool {
                         },
                         "action": {
                             "type": "string",
-                            "enum": ["list", "status", "get_msg", "kill", "clear"],
-                            "description": "操作类型：list 列出全部子代理；status 查看单个子代理状态；get_msg 拉取最新消息；kill 结束运行（保留对话文件）；clear 删除对话文件"
+                            "enum": ["list", "status", "context", "get_msg", "kill", "clear"],
+                            "description": "操作类型：list 列出全部子代理；status 查看单个子代理状态；context 设置上下文压缩阈值；get_msg 拉取最新消息；kill 结束运行（保留对话文件）；clear 删除对话文件"
+                        },
+                        "value": {
+                            "type": "integer",
+                            "description": "context 操作时的上下文阈值（tokens），0 表示恢复默认"
                         }
                     },
                     "required": ["action"]
@@ -124,6 +128,19 @@ impl Tool for OpSubagentTool {
 
         match action {
             "status" => subagent::status(chat, &id).await,
+            "context" => {
+                let value = args["value"].as_u64().unwrap_or(0);
+                notify(ctx, &format!("📏 子代理 {id} 上下文阈值：{value}")).await;
+                match subagent::set_context_window(chat, &id, value) {
+                    Ok(limit) if value == 0 => {
+                        format!("📏 已恢复子代理 {id} 的默认阈值：{}K tokens", limit / 1000)
+                    }
+                    Ok(limit) => {
+                        format!("📏 子代理 {id} 的上下文阈值已设为 {}K tokens", limit / 1000)
+                    }
+                    Err(e) => format!("❌ 设置失败: {e}"),
+                }
+            }
             "kill" => {
                 notify(ctx, &format!("🛑 结束子代理 {id}")).await;
                 if subagent::kill(chat, &id).await {

@@ -152,18 +152,44 @@ async fn compact_context(chat: &str, id: &str) -> Result<(usize, usize)> {
     Ok((messages.len(), keep.len()))
 }
 
+/// 子代理生效的上下文压缩阈值：
+/// 自己设置的值 > 配置里的 `subagent_context_window` > 全局 `context_window`。
+pub fn effective_context_window(chat: &str, id: &str) -> u64 {
+    let own = load_doc(chat, id)["context_window"].as_u64().unwrap_or(0);
+    if own > 0 {
+        return own;
+    }
+    match ModelConfig::load() {
+        Ok(cfg) if cfg.subagent_context_window > 0 => cfg.subagent_context_window,
+        Ok(cfg) => cfg.context_window,
+        Err(_) => 0,
+    }
+}
+
+/// 设置子代理自己的上下文阈值，`0` 表示恢复默认；返回生效值。
+pub fn set_context_window(chat: &str, id: &str, value: u64) -> Result<u64> {
+    let mut doc = load_doc(chat, id);
+    if value == 0 {
+        if let Some(map) = doc.as_object_mut() {
+            map.remove("context_window");
+        }
+    } else {
+        doc["context_window"] = json!(value);
+    }
+    store_doc(chat, id, &doc)?;
+    Ok(effective_context_window(chat, id))
+}
+
 /// 超过上下文阈值时先压缩（同一个 id 已串行，不会并发压缩）。
 async fn maybe_compact(chat: &str, id: &str) {
-    let Ok(cfg) = ModelConfig::load() else {
-        return;
-    };
-    if usage_total(chat, id) <= cfg.context_window {
+    let limit = effective_context_window(chat, id);
+    if limit == 0 || usage_total(chat, id) <= limit {
         return;
     }
     match compact_context(chat, id).await {
         Ok((before, after)) => log::info(
             "subagent",
-            format!("子代理 {id} 已压缩上下文：{before} 条消息 -> {after} 条"),
+            format!("子代理 {id} 已压缩上下文：{before} 条消息 -> {after} 条（阈值 {limit}）"),
         ),
         Err(e) => log::warn("subagent", format!("子代理 {id} 自动压缩失败：{e}")),
     }

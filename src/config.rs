@@ -15,6 +15,8 @@ pub struct ModelConfig {
     pub reasoning: String,
     /// 上下文窗口阈值：超过该 token 数就先压缩历史。
     pub context_window: u64,
+    /// 子代理的上下文窗口阈值，0 表示沿用 `context_window`。
+    pub subagent_context_window: u64,
 }
 
 impl ModelConfig {
@@ -52,6 +54,9 @@ impl ModelConfig {
                 .unwrap_or("disabled")
                 .to_string(),
             context_window: json["config"]["context_window"].as_u64().unwrap_or(800_000),
+            subagent_context_window: json["config"]["subagent_context_window"]
+                .as_u64()
+                .unwrap_or(0),
         })
     }
 }
