@@ -164,12 +164,22 @@ pub async fn compact_now(chat: &str, id: &str) -> Result<(usize, usize)> {
     compact_context(chat, id).await
 }
 
+/// 轮间压缩的状态：用于识别「压缩没效果」并停下来。
+#[derive(Default)]
+struct CompactState {
+    /// 上次压缩前的用量，0 表示还没压过。
+    last_before: u64,
+    /// 已判定压缩无效（上下文主体是 system prompt），本回合不再尝试。
+    gave_up: bool,
+}
+
 /// 轮间钩子：一个回合里连续跑工具时，用量超阈值就地压缩。
 async fn round_compact(
     chat: &str,
     id: &str,
     messages: Vec<Value>,
     usage: Value,
+    state: &Mutex<CompactState>,
 ) -> Option<Vec<Value>> {
     let limit = effective_context_window(chat, id);
     if limit == 0 {
@@ -177,13 +187,35 @@ async fn round_compact(
     }
     let used = usage["total_tokens"].as_u64().unwrap_or(0);
     if used <= limit {
+        // 已经压到阈值以内，重置状态，之后涨上来还能再压
+        *state.lock().await = CompactState::default();
         return None;
+    }
+
+    {
+        let st = state.lock().await;
+        if st.gave_up {
+            return None;
+        }
+        // 上次压缩后用量几乎没降：说明大头是 system prompt，再压也没用
+        if st.last_before > 0 && used * 10 >= st.last_before * 9 {
+            log::warn(
+                "subagent",
+                format!(
+                    "子代理 {id} 压缩后用量仍在 {used}（阈值 {limit}），停止轮间压缩：上下文主体是 system prompt"
+                ),
+            );
+            drop(st);
+            state.lock().await.gave_up = true;
+            return None;
+        }
     }
     let system = messages.first().cloned()?;
     let history = messages.get(1..).unwrap_or_default().to_vec();
 
     match compact_messages(chat, id, &history).await {
         Ok(keep) => {
+            state.lock().await.last_before = used;
             log::info(
                 "subagent",
                 format!(
@@ -493,13 +525,15 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     let task_done = done.clone();
     let hook_chat = chat.to_string();
     let hook_id = id.to_string();
+    let compact_state = Arc::new(Mutex::new(CompactState::default()));
     let mut handle = Box::pin(tokio::spawn(async move {
         let _guard = guard;
         // 轮间钩子：让长任务在一个回合内也能按需压缩
         let hook = move |messages: Vec<Value>, usage: Value| {
             let chat = hook_chat.clone();
             let id = hook_id.clone();
-            Box::pin(async move { round_compact(&chat, &id, messages, usage).await })
+            let state = compact_state.clone();
+            Box::pin(async move { round_compact(&chat, &id, messages, usage, &state).await })
                 as std::pin::Pin<
                     Box<dyn std::future::Future<Output = Option<Vec<Value>>> + Send + 'static>,
                 >
