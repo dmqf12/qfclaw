@@ -11,6 +11,9 @@ use super::llm::ChatRequest;
 use super::session;
 use crate::log;
 
+/// 单次摘要请求的最大输入字符数，超长时只取末尾。
+const MAX_SUMMARY_INPUT_CHARS: usize = 300_000;
+
 /// 压缩提示词。
 const SUMMARY_PROMPT: &str = "\
 你是对话压缩器。把下面的「历史记忆」和「近期对话」合并成一段详细摘要，作为后续对话的长期记忆。
@@ -40,6 +43,14 @@ pub fn needed(chat: &str, context_window: u64) -> bool {
 
 /// 压缩指定会话，返回压缩前后对比。
 pub async fn compact(chat: &str) -> Result<Report> {
+    // 与对话任务互斥：压缩期间不让新任务写历史
+    let lock = session::chat_lock(chat).await;
+    let _guard = lock.lock_owned().await;
+    compact_unlocked(chat).await
+}
+
+/// 调用方已持有会话锁时使用（避免自锁）。
+pub async fn compact_unlocked(chat: &str) -> Result<Report> {
     let memory = session::memory(chat);
     let messages = session::load_history(chat)?;
     let before_tokens = session::status(chat).1;
@@ -84,12 +95,30 @@ pub async fn summarize(memory: &str, messages: &[Value]) -> Result<String> {
     if source.trim().is_empty() {
         bail!("没有可压缩的对话内容");
     }
+    // 防御：待压缩内容本身超长时整段发过去必然失败，截取末尾（最新内容更重要）
+    let source = if source.chars().count() > MAX_SUMMARY_INPUT_CHARS {
+        let tail: String = source
+            .chars()
+            .rev()
+            .take(MAX_SUMMARY_INPUT_CHARS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("（早期内容过长已省略）\n{tail}")
+    } else {
+        source
+    };
 
-    // 总结请求：不带系统提示词、不带工具
+    // 总结请求：带压缩专用提示，不带业务提示与工具
     let request = ChatRequest::summary(SUMMARY_PROMPT, &source)?;
     let reply = request.send().await?;
-    let summary = reply["choices"][0]["message"]["content"]
+    let message = &reply["choices"][0]["message"];
+    // 极少数模型会把摘要写进 reasoning_content，正文为空时兜底
+    let summary = message["content"]
         .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| message["reasoning_content"].as_str())
         .unwrap_or_default()
         .trim()
         .to_string();
@@ -97,6 +126,20 @@ pub async fn summarize(memory: &str, messages: &[Value]) -> Result<String> {
         bail!("压缩失败：模型没有返回摘要");
     }
     Ok(summary)
+}
+
+/// 压缩后保留「最后一条用户消息及其之后的全部消息」。
+///
+/// 轮间压缩发生在工具执行之后，只留最后一条 user 会把本轮
+/// `assistant(tool_calls) + tool(...)` 整段丢掉，模型会重复执行同一工具。
+pub fn keep_last_turn(messages: &[Value]) -> Vec<Value> {
+    match messages
+        .iter()
+        .rposition(|m| m["role"].as_str() == Some("user"))
+    {
+        Some(idx) => messages[idx..].to_vec(),
+        None => messages.last().cloned().into_iter().collect(),
+    }
 }
 
 /// 压缩后应当保留的消息：最后一条用户消息。

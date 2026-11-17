@@ -150,6 +150,14 @@ impl Tool for FileTool {
                 read_text(file, offset, limit)
             }
             "write" => {
+                // 模型漏传 content 时不能把已有文件清空，必须显式给空串才允许覆盖
+                if args.get("content").is_none()
+                    && fs::metadata(file).map(|m| m.len() > 0).unwrap_or(false)
+                {
+                    return format!(
+                        "❌ 未提供 content，拒绝覆盖非空文件 {file}（要清空请显式传空字符串）"
+                    );
+                }
                 let content = args["content"].as_str().unwrap_or("");
                 if content.chars().count() > MAX_WRITE_CHARS {
                     return format!(

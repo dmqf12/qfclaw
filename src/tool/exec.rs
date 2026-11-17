@@ -177,7 +177,9 @@ async fn run(args: &Value, ctx: &ToolContext) -> String {
     if let Err(e) = fs::create_dir_all(&abs_task_dir) {
         return format!("❌ 创建任务目录失败: {e}");
     }
-    let script = format!("source pyvenv/bin/activate\n{cmd_text}");
+    // `exec 2>&1` 把整段脚本的 stderr 并到 stdout：分开读需要先读完一路才会读另一路，
+    // 子进程写满 stderr 管道（64KB）就会死锁
+    let script = format!("source pyvenv/bin/activate\nexec 2>&1\n{cmd_text}\n");
     if let Err(e) = fs::write(format!("{abs_task_dir}/exec.sh"), script) {
         return format!("❌ 写入执行脚本失败: {e}");
     }
@@ -186,7 +188,7 @@ async fn run(args: &Value, ctx: &ToolContext) -> String {
     let mut child = match Command::new("bash")
         .arg(format!("{abs_task_dir}/exec.sh"))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         // 独立进程组：取消时可以连同子进程一起结束
         .process_group(0)
         // 任务被取消/超时丢弃时一并结束子进程，避免残留
@@ -200,14 +202,12 @@ async fn run(args: &Value, ctx: &ToolContext) -> String {
     // 进程组 pid 与 bash 一致（process_group(0) 让它成为组长）
     let mut group = GroupGuard(child.id());
 
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let mut reader = child.stdout.take().unwrap();
 
-    // 异步捕获输出（stdout + stderr 合并），只保留最新部分
+    // 异步捕获输出（stderr 已在脚本里并入 stdout），只保留最新部分
     let output = Arc::new(Mutex::new(String::new()));
     let output_writer = output.clone();
     let reader = tokio::spawn(async move {
-        let mut reader = stdout.chain(stderr);
         let mut decoder = Utf8Decoder::default();
         let mut buf = [0u8; 1024];
         loop {

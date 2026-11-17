@@ -64,6 +64,15 @@ pub struct ToolContext {
     notice: Arc<Mutex<Option<(MsgId, String)>>>,
 }
 
+/// 工具执行计数守卫。
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl ToolContext {
     pub fn new(
         channel: Arc<dyn Channel>,
@@ -116,14 +125,11 @@ impl ToolContext {
         }
     }
 
-    /// 标记一个工具开始执行。
-    fn enter_tool(&self) {
+    /// 标记一个工具开始执行：返回的守卫在 drop 时自动减计数，
+    /// 工具被 abort / panic 也不会把计数漏掉（否则 `/stop` 会永远以为有工具在跑）。
+    fn enter_tool(&self) -> ActiveGuard {
         self.active.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// 标记一个工具执行结束。
-    fn exit_tool(&self) {
-        self.active.fetch_sub(1, Ordering::SeqCst);
+        ActiveGuard(self.active.clone())
     }
 
     /// 记住本次工具的提示消息，结束时会把结果追加进去。
@@ -210,13 +216,11 @@ impl ToolRegistry {
         );
         let started = Instant::now();
         let result = {
-            ctx.enter_tool();
-            let result = match self.tools.iter().find(|t| t.name() == name) {
+            let _guard = ctx.enter_tool();
+            match self.tools.iter().find(|t| t.name() == name) {
                 Some(tool) => tool.call(args, ctx).await,
-                None => format!("未知工具: {name}"),
-            };
-            ctx.exit_tool();
-            result
+                None => format!("❌ 未知工具: {name}"),
+            }
         };
         log::info(
             "tool",

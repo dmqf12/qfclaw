@@ -519,7 +519,21 @@ impl Channel for TelegramChannel {
         log::info("tg", brief);
         let mut ids = Vec::with_capacity(parts.len() + 1);
         for part in &parts {
-            ids.push(self.send_text(&msg, part, false).await?);
+            match self.send_text(&msg, part, false).await {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    // 中途失败：把已发出的分段登记好并删除，避免留下半截消息
+                    if !ids.is_empty() {
+                        let last_id = ids.last().cloned().unwrap_or_default();
+                        PARTS
+                            .lock()
+                            .await
+                            .insert(format!("{}|{last_id}", msg.chat_id), ids);
+                        self.delete_after(&msg.chat_id, &last_id, 0);
+                    }
+                    return Err(e);
+                }
+            }
         }
         ids.push(self.send_text(&msg, &last, true).await?);
         let last_id = ids.last().cloned().unwrap_or_default();
@@ -869,8 +883,8 @@ fn sanitize_name(name: &str) -> String {
 /// 转义 MarkdownV2 特殊字符。
 fn escape_markdown_v2(text: &str) -> String {
     const SPECIALS: &[char] = &[
-        '_', '*', '[', ']', '(', ')', '~', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!', '\\',
-        '$',
+        '_', '*', '[', ']', '(', ')', '~', '`', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!',
+        '\\', '$',
     ];
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {

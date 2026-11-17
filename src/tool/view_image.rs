@@ -81,6 +81,16 @@ impl Tool for ViewImageTool {
                 },
             }
         } else {
+            // 先看文件大小，避免把超大文件整个读进内存
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.len() > MAX_IMAGE_BYTES => {
+                    return format!(
+                        "❌ 图片过大（{:.1}MB，上限 16MB）",
+                        meta.len() as f64 / 1024.0 / 1024.0
+                    );
+                }
+                _ => {}
+            }
             match std::fs::read(path) {
                 Ok(data) => {
                     let name = Path::new(path)
@@ -145,7 +155,57 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// 下载网络图片，返回内容与文件名。
+/// 只允许公网 http(s) 地址，挡掉回环 / 内网 / 链路本地目标（SSRF）。
+fn check_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| "❌ 只支持 http(s) 图片地址".to_string())?;
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or_default();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let blocked = host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "::1"
+        || host == "::"
+        || host.starts_with("fe80:")
+        || host.starts_with("fc")
+        || host.starts_with("fd")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || (host.starts_with("172.")
+            && host
+                .split('.')
+                .nth(1)
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| (16..=31).contains(&n)));
+    if blocked {
+        return Err(format!("❌ 拒绝访问内网/本地地址: {host}"));
+    }
+    Ok(())
+}
+
 async fn download(url: &str) -> Result<(Vec<u8>, String), String> {
+    check_url(url)?;
     let resp = Client::new()
         .get(url)
         .timeout(Duration::from_secs(30))
@@ -154,6 +214,15 @@ async fn download(url: &str) -> Result<(Vec<u8>, String), String> {
         .map_err(|e| format!("❌ 下载图片失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("❌ 下载图片失败: HTTP {}", resp.status()));
+    }
+    // 有 content-length 就先拒绝超大响应，避免边下边占内存
+    if let Some(len) = resp.content_length()
+        && len > MAX_IMAGE_BYTES
+    {
+        return Err(format!(
+            "❌ 图片过大（{:.1}MB，上限 16MB）",
+            len as f64 / 1024.0 / 1024.0
+        ));
     }
 
     // 按 MIME 决定扩展名，URL 里没有后缀时也能正确识别

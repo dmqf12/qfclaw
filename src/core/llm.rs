@@ -61,6 +61,8 @@ impl ChatRequest {
         ])?;
         request.tools = json!([]);
         request.tool_choice = "none".to_string();
+        // 摘要请求不需要推理：开着可能只返回 reasoning_content，正文为空
+        request.thinking = "disabled".to_string();
         Ok(request)
     }
 

@@ -34,7 +34,8 @@ pub fn write_json_atomic(path: &str, value: &Value) -> Result<()> {
     if let Some(dir) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = format!("{path}.tmp");
+    // 临时名带 pid + 随机数：并发写同一路径时不会互相踩半截文件
+    let tmp = format!("{path}.{}.{}.tmp", std::process::id(), fastrand::u32(..));
     serde_json::to_writer_pretty(std::fs::File::create(&tmp)?, value)?;
     std::fs::rename(&tmp, path)?;
     Ok(())

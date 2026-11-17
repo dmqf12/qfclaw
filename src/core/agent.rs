@@ -90,15 +90,17 @@ async fn run_tools(ctx: &ToolContext, calls: &[Value]) -> Vec<Value> {
         };
     }
 
+    // 每个 tool_call 都必须有一条 tool 消息，否则下一次请求会被接口拒绝
     order
         .into_iter()
-        .filter_map(|call_id| {
-            collected.get(&call_id).map(|content| {
-                json!({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": content,
-                })
+        .map(|call_id| {
+            let content = collected
+                .remove(&call_id)
+                .unwrap_or_else(|| "❌ 工具执行崩溃，无输出".to_string());
+            json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": content,
             })
         })
         .collect()
@@ -309,6 +311,10 @@ pub async fn main(
     cancel: Arc<Mutex<CancellationToken>>,
     active: Arc<AtomicUsize>,
 ) -> Result<()> {
+    // 整个会话任务持锁：/compact、/clear 会等它结束，不会互相覆盖历史
+    let chat_lock = session::chat_lock(&chat_id).await;
+    let _chat_guard = chat_lock.lock_owned().await;
+
     // 上下文接近窗口上限时先压缩，再处理新消息
     if let Ok(cfg) = ModelConfig::load()
         && compact::needed(&chat_id, cfg.context_window)
@@ -322,7 +328,7 @@ pub async fn main(
                 cfg.context_window
             ),
         );
-        if let Err(e) = compact::compact(&chat_id).await {
+        if let Err(e) = compact::compact_unlocked(&chat_id).await {
             log::error("compact", format!("{chat_id} 自动压缩失败：{e}"));
         }
     }

@@ -45,7 +45,11 @@ pub async fn exec_cmd(channel: Arc<dyn Channel>, chat_id: &str, cmd_text: &str) 
                     "cmd",
                     format!("{} 建话题失败，改为重置当前对话：{e}", log::chat(chat_id)),
                 );
-                session::reset(chat_id)?;
+                {
+                    let lock = session::chat_lock(chat_id).await;
+                    let _guard = lock.lock_owned().await;
+                    session::reset(chat_id)?;
+                }
                 reply(&channel, chat_id, "✅ 新对话已开始").await?;
             }
         }
@@ -54,7 +58,11 @@ pub async fn exec_cmd(channel: Arc<dyn Channel>, chat_id: &str, cmd_text: &str) 
 
     // 删除当前对话：消息文件移到 messages/clear/，话题一并删除
     if cmd_text == "/clear" {
-        session::clear(chat_id)?;
+        {
+            let lock = session::chat_lock(chat_id).await;
+            let _guard = lock.lock_owned().await;
+            session::clear(chat_id)?;
+        }
         log::info("cmd", format!("{} 对话已归档", log::chat(chat_id)));
         // 话题删除后无法再发消息，只有删除失败时才回执
         if channel.delete_topic(chat_id).await.is_err() {

@@ -16,8 +16,10 @@
 //! 旧版本把 state 与消息放在同一个文件里、memory 放在 meta 里，
 //! 读取时都会自动迁移到当前结构。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -31,6 +33,21 @@ const META_DIR: &str = "../messages/meta";
 
 /// 串行化状态文件的读改写，避免并发写入互相覆盖。
 static META_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// 每个会话一把异步锁：对话任务、上下文压缩、清空/重置互斥。
+///
+/// 压缩期间到来的新消息会在这里排队，等压缩写完再开始，避免历史被覆盖。
+static CHAT_LOCKS: Lazy<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| tokio::sync::Mutex::new(HashMap::new()));
+
+/// 取某个会话的锁（同一个会话返回同一把）。
+pub async fn chat_lock(chat: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = CHAT_LOCKS.lock().await;
+    locks
+        .entry(file_key(chat))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// 文件名安全化（Telegram 的 chat / thread 都是数字，这里只兜底）。
 fn file_key(chat: &str) -> String {
@@ -173,7 +190,12 @@ pub fn save(chat: &str, messages: &[Value]) -> Result<()> {
     doc["messages"] = json!(messages.get(1..).unwrap_or_default());
     // 元信息已迁到 meta 后，对话文件只保留记忆与消息
     let doc = if Path::new(&info_path(chat)).exists() {
-        json!({ "memory": doc["memory"].clone(), "messages": doc["messages"].clone() })
+        json!({
+            "memory": doc["memory"].clone(),
+            // 长期记忆快照也要保留，否则保存历史会把它抹掉
+            "memory_snapshot": doc["memory_snapshot"].clone(),
+            "messages": doc["messages"].clone()
+        })
     } else {
         doc
     };

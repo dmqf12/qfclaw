@@ -130,9 +130,13 @@ fn record_usage(chat: &str, id: &str, usage: &Value) -> Result<()> {
 }
 
 /// 压缩一段消息：摘要写入 `memory`，消息只留最后一条用户消息，返回保留的消息。
-async fn compact_messages(chat: &str, id: &str, messages: &[Value]) -> Result<Vec<Value>> {
+async fn compact_messages(
+    chat: &str,
+    id: &str,
+    messages: &[Value],
+    keep: Vec<Value>,
+) -> Result<Vec<Value>> {
     let summary = compact::summarize(&memory(chat, id), messages).await?;
-    let keep = compact::keep_last_user(messages);
 
     let mut doc = load_doc(chat, id);
     doc["memory"] = json!(summary);
@@ -147,7 +151,8 @@ async fn compact_messages(chat: &str, id: &str, messages: &[Value]) -> Result<Ve
 /// 压缩子代理全部历史（新回合开始前调用）。
 async fn compact_context(chat: &str, id: &str) -> Result<(usize, usize)> {
     let messages = load_messages(chat, id);
-    let keep = compact_messages(chat, id, &messages).await?;
+    let keep = compact::keep_last_user(&messages);
+    let keep = compact_messages(chat, id, &messages, keep).await?;
     Ok((messages.len(), keep.len()))
 }
 
@@ -205,7 +210,9 @@ async fn round_compact(
     let system = messages.first().cloned()?;
     let history = messages.get(1..).unwrap_or_default().to_vec();
 
-    match compact_messages(chat, id, &history).await {
+    // 保住本轮的工具调用与结果，避免模型重复执行有副作用的工具
+    let keep = compact::keep_last_turn(&history);
+    match compact_messages(chat, id, &history, keep).await {
         Ok(keep) => {
             state.lock().await.last_before = used;
             log::info(
@@ -282,10 +289,9 @@ pub fn latest(chat: &str, id: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// 正在运行的子代理：中止句柄 + 退出通知。
+/// 正在运行的子代理（只存中止句柄）。
 struct Running {
     abort: tokio::task::AbortHandle,
-    done: Arc<tokio::sync::Notify>,
 }
 
 /// 正在运行的子代理（`chat|id` → 句柄），供 `op_subagent` 结束运行。
@@ -305,11 +311,9 @@ pub async fn kill(chat: &str, id: &str) -> bool {
     let Some(running) = RUNNING.lock().await.remove(&running_key(chat, id)) else {
         return false;
     };
-    // 先取等待器再 abort，避免任务结束太快而错过通知
-    let done = running.done.notified();
     running.abort.abort();
-    // 兜底 5 秒：正常情况 abort 后毫秒级退出
-    let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    // abort 只是标记丢弃，任务不会执行任何收尾代码；等一小会让它真正退出
+    tokio::time::sleep(Duration::from_millis(100)).await;
     true
 }
 
@@ -511,8 +515,6 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     // 都不中断它，而是放手让它继续在后台跑（结果随时可用 `get_msg` 取回）。
     let key = running_key(chat, id);
     let done_key = key.clone();
-    let done = Arc::new(tokio::sync::Notify::new());
-    let task_done = done.clone();
     let hook_chat = chat.to_string();
     let hook_id = id.to_string();
     let compact_state = Arc::new(Mutex::new(CompactState::default()));
@@ -533,17 +535,20 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
             let _ = record_usage(&usage_chat, &usage_id, usage);
         }
         RUNNING.lock().await.remove(&done_key);
-        task_done.notify_one();
         result
     }));
     // 登记到运行表，`op_subagent kill` 可随时结束它
     RUNNING.lock().await.insert(
-        key,
+        key.clone(),
         Running {
             abort: handle.abort_handle(),
-            done,
         },
     );
+    // 任务可能在登记前就已结束（配置/网络错误）：清掉幽灵条目，
+    // 否则 status 永远显示「运行中」、compact 永久被拒
+    if handle.is_finished() {
+        RUNNING.lock().await.remove(&key);
+    }
 
     // 不等结果：任务已在后台跑起来，立刻返回
     if !wait {
