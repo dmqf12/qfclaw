@@ -485,9 +485,7 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
                 return not_waiting(id, wait);
             }
             _ = token.cancelled() => {
-                return format!(
-                    "🛑 已停止等待子代理 {id}，它仍在运行，稍后用 op_subagent 的 get_msg 取回结果；要继续该子代理，直接再用相同 id 调用 subagent"
-                );
+                return hint("🛑", id, "已停止等待，仍在后台运行");
             }
         }
     } else {
@@ -562,9 +560,7 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
             "subagent",
             format!("{} 子代理 {id} 转后台运行（未等待结果）", log::chat(chat)),
         );
-        return format!(
-            "🔀 子代理 {id} 已在后台运行，稍后用 op_subagent 的 get_msg 取回结果；要继续该子代理，直接再用相同 id 调用 subagent"
-        );
+        return hint("🔀", id, "已在后台运行");
     }
 
     let mut cancelled = false;
@@ -606,25 +602,28 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
         ),
     );
     if cancelled {
-        format!(
-            "🛑 子代理 {id} 已转后台继续运行，稍后用 op_subagent 的 get_msg 取回结果；要继续该子代理，直接再用相同 id 调用 subagent"
-        )
+        hint("🛑", id, "已停止等待，转后台继续运行")
     } else {
-        format!(
-            "⏱ 子代理 {id} 前台等待超过 {WAIT_TIMEOUT_SECS}s，已转后台继续运行，稍后用 op_subagent 的 get_msg 取回结果；要继续该子代理，直接再用相同 id 调用 subagent"
+        hint(
+            "⏱",
+            id,
+            &format!("前台等 {WAIT_TIMEOUT_SECS}s 超时，转后台继续运行"),
         )
     }
 }
 
-/// 「没等到结果」的统一提示：区分没等（后台跑）与等超时。
+/// 没在前台拿到结果时的统一提示。
+fn hint(icon: &str, id: &str, what: &str) -> String {
+    format!(
+        "{icon} 子代理 {id} {what}；用 op_subagent get_msg 取回，继续它就再用相同 id 调 subagent"
+    )
+}
+
+/// 「没等到结果」的提示：区分没等（后台跑）与等超时。
 fn not_waiting(id: &str, wait: bool) -> String {
     if wait {
-        format!(
-            "⏱ 子代理 {id} 正在运行，等待超过 {WAIT_TIMEOUT_SECS}s，稍后用 op_subagent 的 get_msg 取回结果；要继续该子代理，直接再用相同 id 调用 subagent"
-        )
+        hint("⏱", id, &format!("仍在运行（已等 {WAIT_TIMEOUT_SECS}s）"))
     } else {
-        format!(
-            "🔀 子代理 {id} 正在运行，本次未等待结果，稍后用 op_subagent 的 get_msg 取回结果；要继续该子代理，直接再用相同 id 调用 subagent"
-        )
+        hint("🔀", id, "已在后台运行（未等待）")
     }
 }

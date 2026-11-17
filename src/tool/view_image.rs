@@ -43,7 +43,7 @@ impl Tool for ViewImageTool {
             "type": "function",
             "function": {
                 "name": "view_image",
-                "description": "查看本地文件或网络图片，图片内容会加入你的上下文。支持 jpg/jpeg/png/gif/webp，单张不超过 16MB。",
+                "description": "查看本地或网络图片，内容会进入上下文。支持 jpg/png/gif/webp，≤16MB。",
                 "parameters": {
                     "type": "object",
                     "properties": {

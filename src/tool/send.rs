@@ -17,7 +17,7 @@ impl Tool for SendTool {
             "type": "function",
             "function": {
                 "name": "send_file",
-                "description": "向用户发送视频，图片，音频文件或者文本消息, 图片不能超过10mb其他文件不能超过50mb",
+                "description": "向用户发送图片/视频/音频/文件或文本。图片≤10MB，其他≤50MB。",
                 "parameters": {
                     "type": "object",
                     "properties": {

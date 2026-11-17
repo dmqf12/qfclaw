@@ -19,25 +19,25 @@ impl Tool for SubagentTool {
             "type": "function",
             "function": {
                 "name": "subagent",
-                "description": "把子任务交给子代理并取回结论。同一个 id 可以反复调用：每次调用都是给这个子代理追加一条消息，它会带着已有上下文继续，相当于持续对话。要继续、追问、补充信息、让它做下一步，直接再用相同 id 调用即可，不要 kill 也不要换新 id。适合调研、批量处理、长链路操作；不要用它做需要和用户确认的事。",
+                "description": "把子任务交给子代理执行并取回结论。同一 id 反复调用即为追加消息，它会带着已有上下文继续；要继续、追问、补信息就直接用同一 id，不要 kill 或换新 id。子代理看不到本对话，content 必须自包含。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "content": {
                             "type": "string",
-                            "description": "要发送给子代理的消息（必须自包含，子代理看不到当前对话）"
+                            "description": "发给子代理的消息，必须自包含"
                         },
                         "id": {
                             "type": "string",
-                            "description": "子代理 id。相同 id 复用同一份上下文，重复调用即为追加消息"
+                            "description": "子代理 id，相同 id 复用同一份上下文"
                         },
                         "get_msg": {
                             "type": "boolean",
-                            "description": "只读取该子代理最新一条消息，忽略 content；不会让它继续工作。要继续工作请正常调用并传 content"
+                            "description": "只读最新一条消息，不干活；要它继续就正常传 content"
                         },
                         "wait": {
                             "type": "boolean",
-                            "description": "是否在前台等待子代理返回结果，默认 true。为 false 时立即转到后台运行、马上返回，之后用 op_subagent 的 get_msg 取回结果"
+                            "description": "是否在前台等结果，默认 true；false 则立即转后台，用 op_subagent get_msg 取回"
                         }
                     },
                     "required": ["id"]
@@ -87,7 +87,7 @@ impl Tool for OpSubagentTool {
             "type": "function",
             "function": {
                 "name": "op_subagent",
-                "description": "查看与管理子代理，不用于和子代理对话。list 列出本会话全部子代理及运行状态；status 查看某个子代理的详细状态（是否运行中、消息数、记忆字数、上下文用量、最后活动时间）；context 设置该子代理的上下文压缩阈值；compact 立即压缩该子代理的历史；get_msg 拉取最新一条消息；kill 结束正在运行的任务（对话上下文保留，之后仍可用相同 id 继续）；clear 删除对话文件（先结束运行）。只是想追加消息或让子代理继续时，不要用本工具，直接调用 subagent 并复用相同 id。",
+                "description": "管理子代理（不与它对话）。list 列出全部；status 看运行状态与上下文用量；context 设压缩阈值；compact 立即压缩历史；get_msg 拉最新消息；kill 结束运行（上下文保留）；clear 删除对话文件。要追加消息请直接用 subagent 复用 id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -98,7 +98,7 @@ impl Tool for OpSubagentTool {
                         "action": {
                             "type": "string",
                             "enum": ["list", "status", "context", "compact", "get_msg", "kill", "clear"],
-                            "description": "操作类型：list 列出全部子代理；status 查看单个子代理状态；context 设置上下文压缩阈值；compact 立即压缩历史；get_msg 拉取最新消息；kill 结束运行（保留对话文件）；clear 删除对话文件"
+                            "description": "操作类型"
                         },
                         "value": {
                             "type": "integer",
@@ -133,10 +133,10 @@ impl Tool for OpSubagentTool {
                 notify(ctx, &format!("📏 子代理 {id} 上下文阈值：{value}")).await;
                 match subagent::set_context_window(chat, &id, value) {
                     Ok(limit) if value == 0 => {
-                        format!("📏 已恢复子代理 {id} 的默认阈值：{}K tokens", limit / 1000)
+                        format!("📏 {id} 已恢复默认阈值 {}K", limit / 1000)
                     }
                     Ok(limit) => {
-                        format!("📏 子代理 {id} 的上下文阈值已设为 {}K tokens", limit / 1000)
+                        format!("📏 {id} 的阈值已设为 {}K tokens", limit / 1000)
                     }
                     Err(e) => format!("❌ 设置失败: {e}"),
                 }
@@ -144,9 +144,9 @@ impl Tool for OpSubagentTool {
             "kill" => {
                 notify(ctx, &format!("🛑 结束子代理 {id}")).await;
                 if subagent::kill(chat, &id).await {
-                    format!("🛑 已结束子代理 {id} 的运行（对话文件保留）")
+                    format!("🛑 已结束 {id} 的运行（对话保留）")
                 } else {
-                    format!("⚠️ 子代理 {id} 当前没有在运行")
+                    format!("⚠️ {id} 当前没有在运行")
                 }
             }
             "clear" => {
@@ -155,34 +155,28 @@ impl Tool for OpSubagentTool {
                 let killed = subagent::kill(chat, &id).await;
                 match subagent::remove(chat, &id) {
                     Ok(true) => format!(
-                        "🧹 已删除子代理 {id} 的对话文件{}",
-                        if killed {
-                            "（并结束了运行）"
-                        } else {
-                            ""
-                        }
+                        "🧹 已删除 {id} 的对话文件{}",
+                        if killed { "（并结束运行）" } else { "" }
                     ),
-                    Ok(false) => format!("⚠️ 子代理 {id} 没有对话文件"),
+                    Ok(false) => format!("⚠️ {id} 没有对话文件"),
                     Err(e) => format!("❌ 删除失败: {e}"),
                 }
             }
             "compact" => {
                 if subagent::is_running(chat, &id).await {
-                    return format!(
-                        "⚠️ 子代理 {id} 正在运行，压缩会和它的写入冲突；先 op_subagent kill 再压缩，或直接等它自己轮间压缩"
-                    );
+                    return format!("⚠️ {id} 正在运行，先 kill 再压缩（或等它自己轮间压缩）");
                 }
                 notify(ctx, &format!("🗜 压缩子代理 {id}")).await;
                 match subagent::compact_now(chat, &id).await {
                     Ok((before, after)) => {
-                        format!("🗜 已压缩子代理 {id}：{before} 条消息 → {after} 条")
+                        format!("🗜 已压缩 {id}：{before} → {after} 条")
                     }
                     Err(e) => format!("❌ 压缩失败: {e}"),
                 }
             }
             "get_msg" => match subagent::latest(chat, &id) {
                 Some(text) => text,
-                None => format!("子代理 {id} 暂无可返回的消息"),
+                None => format!("{id} 暂无可返回的消息"),
             },
             other => format!("❌ 未知操作: {other}"),
         }

@@ -38,7 +38,7 @@ impl Tool for TaskTool {
             "type": "function",
             "function": {
                 "name": "op_task",
-                "description": "管理或查看已启动任务的状态。可以获取实时标准输出/错误日志，或者强制终止正在运行的任务。",
+                "description": "查看后台任务的输出或终止它。",
                 "parameters": {
                     "type": "object",
                     "properties": {
