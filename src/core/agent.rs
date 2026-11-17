@@ -26,6 +26,20 @@ use crate::tool::{ToolContext, registry};
 /// 保存历史（不含 system）的回调。
 pub type SaveFn<'a> = &'a (dyn Fn(&[Value]) -> Result<()> + Send + Sync);
 
+/// 每轮工具调用之后的钩子：返回 `Some` 表示用新消息列表替换当前上下文。
+///
+/// 子代理用它做「轮间压缩」——长任务在一个回合里连续跑很多轮时，
+/// 也能按上下文用量自动压缩，不必等下一次调用。
+pub type RoundHook<'a> = &'a (
+        dyn Fn(
+    Vec<Value>,
+    Value,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<Vec<Value>>> + Send + 'static>,
+> + Send
+            + Sync
+    );
+
 /// 一轮完整对话的结果。
 pub struct LoopResult {
     /// 本轮所有助手正文（多条时按顺序用换行合并）。
@@ -128,6 +142,7 @@ pub async fn run_loop(
     mut request: ChatRequest,
     mut rx: Option<&mut mpsc::Receiver<String>>,
     on_save: SaveFn<'_>,
+    on_round: Option<RoundHook<'_>>,
 ) -> Result<LoopResult> {
     let mut contents: Vec<String> = Vec::new();
     let mut last_usage = json!({});
@@ -253,6 +268,15 @@ pub async fn run_loop(
 
             request.messages = messages.clone();
             on_save(&messages)?;
+
+            // 轮间检查：子代理可能在一个回合里跑很多轮，按需就地压缩
+            if let Some(hook) = on_round
+                && let Some(compacted) = hook(messages.clone(), last_usage.clone()).await
+            {
+                messages = compacted;
+                request.messages = messages.clone();
+                on_save(&messages)?;
+            }
         } else {
             messages.push(
                 json!({ "role": "assistant", "content": content, "reasoning_content": reasoning }),
@@ -309,7 +333,7 @@ pub async fn main(
     let save_chat = chat_id.clone();
     let on_save = move |messages: &[Value]| session::save(&save_chat, messages);
 
-    let result = run_loop(&ctx, request, Some(&mut rx), &on_save).await?;
+    let result = run_loop(&ctx, request, Some(&mut rx), &on_save, None).await?;
     session::record_usage(&chat_id, &result.usage)?;
     Ok(())
 }

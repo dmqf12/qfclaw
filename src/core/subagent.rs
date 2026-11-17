@@ -137,19 +137,71 @@ fn record_usage(chat: &str, id: &str, usage: &Value) -> Result<()> {
     store_doc(chat, id, &doc)
 }
 
-/// 压缩子代理上下文：摘要写入 `memory`，消息只留最后一条用户消息。
-async fn compact_context(chat: &str, id: &str) -> Result<(usize, usize)> {
-    let memory = memory(chat, id);
-    let messages = load_messages(chat, id);
-    let summary = compact::summarize(&memory, &messages).await?;
-    let keep = compact::keep_last_user(&messages);
+/// 压缩一段消息：摘要写入 `memory`，消息只留最后一条用户消息，返回保留的消息。
+async fn compact_messages(chat: &str, id: &str, messages: &[Value]) -> Result<Vec<Value>> {
+    let summary = compact::summarize(&memory(chat, id), messages).await?;
+    let keep = compact::keep_last_user(messages);
 
     let mut doc = load_doc(chat, id);
     doc["memory"] = json!(summary);
     doc["messages"] = json!(keep);
+    // 压缩后上下文已重建，旧的 usage 不再代表当前大小，留着会反复触发压缩
+    doc["usage"] = json!({});
     store_doc(chat, id, &doc)?;
 
+    Ok(keep)
+}
+
+/// 压缩子代理全部历史（新回合开始前调用）。
+async fn compact_context(chat: &str, id: &str) -> Result<(usize, usize)> {
+    let messages = load_messages(chat, id);
+    let keep = compact_messages(chat, id, &messages).await?;
     Ok((messages.len(), keep.len()))
+}
+
+/// 手动压缩（`op_subagent compact` 用）。
+pub async fn compact_now(chat: &str, id: &str) -> Result<(usize, usize)> {
+    compact_context(chat, id).await
+}
+
+/// 轮间钩子：一个回合里连续跑工具时，用量超阈值就地压缩。
+async fn round_compact(
+    chat: &str,
+    id: &str,
+    messages: Vec<Value>,
+    usage: Value,
+) -> Option<Vec<Value>> {
+    let limit = effective_context_window(chat, id);
+    if limit == 0 {
+        return None;
+    }
+    let used = usage["total_tokens"].as_u64().unwrap_or(0);
+    if used <= limit {
+        return None;
+    }
+    let system = messages.first().cloned()?;
+    let history = messages.get(1..).unwrap_or_default().to_vec();
+
+    match compact_messages(chat, id, &history).await {
+        Ok(keep) => {
+            log::info(
+                "subagent",
+                format!(
+                    "{} 子代理 {id} 轮间压缩：{} 条 → {} 条（用量 {used} > 阈值 {limit}）",
+                    log::chat(chat),
+                    history.len(),
+                    keep.len()
+                ),
+            );
+            let mut next = vec![system];
+            next.extend(keep);
+            Some(next)
+        }
+        Err(e) => {
+            log::warn("subagent", format!("子代理 {id} 轮间压缩失败：{e}"));
+            None
+        }
+    }
 }
 
 /// 子代理生效的上下文压缩阈值：
@@ -217,6 +269,11 @@ static RUNNING: Lazy<Mutex<HashMap<String, Running>>> = Lazy::new(|| Mutex::new(
 
 fn running_key(chat: &str, id: &str) -> String {
     format!("{chat}|{}", id.trim())
+}
+
+/// 子代理是否正在运行。
+pub async fn is_running(chat: &str, id: &str) -> bool {
+    RUNNING.lock().await.contains_key(&running_key(chat, id))
 }
 
 /// 结束正在运行的子代理并等它真正退出，返回是否真的有在运行。
@@ -434,9 +491,20 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     let done_key = key.clone();
     let done = Arc::new(tokio::sync::Notify::new());
     let task_done = done.clone();
+    let hook_chat = chat.to_string();
+    let hook_id = id.to_string();
     let mut handle = Box::pin(tokio::spawn(async move {
         let _guard = guard;
-        let result = run_loop(&sub_ctx, request, None, &on_save).await;
+        // 轮间钩子：让长任务在一个回合内也能按需压缩
+        let hook = move |messages: Vec<Value>, usage: Value| {
+            let chat = hook_chat.clone();
+            let id = hook_id.clone();
+            Box::pin(async move { round_compact(&chat, &id, messages, usage).await })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<Vec<Value>>> + Send + 'static>,
+                >
+        };
+        let result = run_loop(&sub_ctx, request, None, &on_save, Some(&hook)).await;
         if let Ok(LoopResult { usage, .. }) = &result {
             let _ = record_usage(&usage_chat, &usage_id, usage);
         }

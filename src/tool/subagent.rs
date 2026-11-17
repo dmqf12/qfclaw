@@ -87,7 +87,7 @@ impl Tool for OpSubagentTool {
             "type": "function",
             "function": {
                 "name": "op_subagent",
-                "description": "查看与管理子代理，不用于和子代理对话。list 列出本会话全部子代理及运行状态；status 查看某个子代理的详细状态（是否运行中、消息数、记忆字数、上下文用量、最后活动时间）；context 设置该子代理的上下文压缩阈值；get_msg 拉取最新一条消息；kill 结束正在运行的任务（对话上下文保留，之后仍可用相同 id 继续）；clear 删除对话文件（先结束运行）。只是想追加消息或让子代理继续时，不要用本工具，直接调用 subagent 并复用相同 id。",
+                "description": "查看与管理子代理，不用于和子代理对话。list 列出本会话全部子代理及运行状态；status 查看某个子代理的详细状态（是否运行中、消息数、记忆字数、上下文用量、最后活动时间）；context 设置该子代理的上下文压缩阈值；compact 立即压缩该子代理的历史；get_msg 拉取最新一条消息；kill 结束正在运行的任务（对话上下文保留，之后仍可用相同 id 继续）；clear 删除对话文件（先结束运行）。只是想追加消息或让子代理继续时，不要用本工具，直接调用 subagent 并复用相同 id。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -97,8 +97,8 @@ impl Tool for OpSubagentTool {
                         },
                         "action": {
                             "type": "string",
-                            "enum": ["list", "status", "context", "get_msg", "kill", "clear"],
-                            "description": "操作类型：list 列出全部子代理；status 查看单个子代理状态；context 设置上下文压缩阈值；get_msg 拉取最新消息；kill 结束运行（保留对话文件）；clear 删除对话文件"
+                            "enum": ["list", "status", "context", "compact", "get_msg", "kill", "clear"],
+                            "description": "操作类型：list 列出全部子代理；status 查看单个子代理状态；context 设置上下文压缩阈值；compact 立即压缩历史；get_msg 拉取最新消息；kill 结束运行（保留对话文件）；clear 删除对话文件"
                         },
                         "value": {
                             "type": "integer",
@@ -164,6 +164,20 @@ impl Tool for OpSubagentTool {
                     ),
                     Ok(false) => format!("⚠️ 子代理 {id} 没有对话文件"),
                     Err(e) => format!("❌ 删除失败: {e}"),
+                }
+            }
+            "compact" => {
+                if subagent::is_running(chat, &id).await {
+                    return format!(
+                        "⚠️ 子代理 {id} 正在运行，压缩会和它的写入冲突；先 op_subagent kill 再压缩，或直接等它自己轮间压缩"
+                    );
+                }
+                notify(ctx, &format!("🗜 压缩子代理 {id}")).await;
+                match subagent::compact_now(chat, &id).await {
+                    Ok((before, after)) => {
+                        format!("🗜 已压缩子代理 {id}：{before} 条消息 → {after} 条")
+                    }
+                    Err(e) => format!("❌ 压缩失败: {e}"),
                 }
             }
             "get_msg" => match subagent::latest(chat, &id) {

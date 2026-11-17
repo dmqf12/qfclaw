@@ -174,7 +174,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 | `edit_file` | 精确替换文件中的一段文本，`old_string` 必须唯一 |
 | `send_file` | 发送图片（≤10MB）/ 其他文件（≤50MB） |
 | `subagent` | 把自包含的子任务交给子代理独立完成，返回结论 |
-| `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`context` 设置上下文阈值、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
+| `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`context` 设置上下文阈值、`compact` 立即压缩历史、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
 | `view_image` | 查看本地或网络图片，图片内容进入上下文 |
 | `memory` | 管理长期记忆：`add` 添加并返回 id、`get` 按 id 或 `all` 读取、`delete` 删除。记忆存 `messages/memory/<会话键>.json`，**要等下次压缩上下文才并入 system prompt**（保证平时 system prompt 稳定、复用缓存） |
 
@@ -199,6 +199,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 - 子代理按会话隔离：不同聊天/话题下的同名 id 互不影响
 - 子代理不向用户发消息，工具进度静默；`send_file` 不可用
 - 子代理内部不能再调用 `subagent`（禁止嵌套）
+- 上下文压缩有两道检查：每次被调用前检查一次；连续跑工具时**每轮工具结束后**也检查一次，超阈值就地压缩（长任务不会撑爆）
 - 同一 `id` 串行执行；`/stop` 或超时只会让它转入后台继续运行，不会中断任务
 - 转后台后可用 `op_subagent`：`list` 列出本会话全部子代理、`status` 看状态（运行中/空闲、消息数、记忆字数、上下文用量与百分比、最后活动时间）、`context` 单独设置该子代理的上下文压缩阈值、`get_msg` 取回结果、`kill` 结束运行、`clear` 删除对话文件
 
