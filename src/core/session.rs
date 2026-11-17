@@ -19,7 +19,6 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use once_cell::sync::Lazy;
@@ -47,10 +46,7 @@ fn info_path(chat: &str) -> String {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::util::now()
 }
 
 /// 空状态结构。
@@ -60,13 +56,7 @@ fn empty_info() -> Value {
 
 /// 原子写入 JSON（临时文件 + rename）。
 fn write_json(path: &str, doc: &Value) -> Result<()> {
-    if let Some(dir) = Path::new(path).parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = format!("{path}.tmp");
-    serde_json::to_writer_pretty(fs::File::create(&tmp)?, doc)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::util::write_json_atomic(path, doc)
 }
 
 /// 读取 JSON 对象；缺失时返回 `None`，损坏时先备份再返回 `None`。

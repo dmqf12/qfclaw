@@ -10,7 +10,6 @@
 
 use std::fs;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use once_cell::sync::Lazy;
@@ -30,10 +29,7 @@ fn path(chat: &str) -> String {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::util::now()
 }
 
 fn empty_doc() -> Value {
@@ -59,12 +55,7 @@ fn load(chat: &str) -> Value {
 }
 
 fn store(chat: &str, doc: &Value) -> Result<()> {
-    fs::create_dir_all(DIR)?;
-    let file = path(chat);
-    let tmp = format!("{file}.tmp");
-    serde_json::to_writer_pretty(fs::File::create(&tmp)?, doc)?;
-    fs::rename(&tmp, file)?;
-    Ok(())
+    crate::util::write_json_atomic(&path(chat), doc)
 }
 
 /// 把 `"all"` / `"m1,m2"` / `"1,2"` 解析成 id 列表。

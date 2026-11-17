@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
 use once_cell::sync::Lazy;
@@ -36,10 +36,7 @@ const DIR: &str = "../messages/subagent";
 const WAIT_TIMEOUT_SECS: u64 = 60;
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::util::now()
 }
 
 fn file_key(id: &str) -> String {
@@ -91,12 +88,7 @@ fn load_doc(chat: &str, id: &str) -> Value {
 
 /// 原子写入子代理文件。
 fn store_doc(chat: &str, id: &str, doc: &Value) -> Result<()> {
-    fs::create_dir_all(DIR)?;
-    let file = path(chat, id);
-    let tmp = format!("{file}.tmp");
-    serde_json::to_writer_pretty(fs::File::create(&tmp)?, doc)?;
-    fs::rename(&tmp, file)?;
-    Ok(())
+    crate::util::write_json_atomic(&path(chat, id), doc)
 }
 
 fn load_messages(chat: &str, id: &str) -> Vec<Value> {

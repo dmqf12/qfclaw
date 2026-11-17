@@ -1,5 +1,7 @@
 //! 通用工具：JSON 文件读取。
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
@@ -17,4 +19,23 @@ pub fn read_json_section(path: &str, key: &str) -> Result<Value> {
         Some(_) => Err(anyhow!("{path} 中的 {key} 不是对象")),
         None => Err(anyhow!("{path} 缺少 {key}")),
     }
+}
+
+/// 当前 unix 时间戳（秒）。
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 原子写入 JSON：自动创建父目录，临时文件 + rename。
+pub fn write_json_atomic(path: &str, value: &Value) -> Result<()> {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = format!("{path}.tmp");
+    serde_json::to_writer_pretty(std::fs::File::create(&tmp)?, value)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
