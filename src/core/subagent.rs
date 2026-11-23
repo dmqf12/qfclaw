@@ -161,13 +161,20 @@ pub async fn compact_now(chat: &str, id: &str) -> Result<(usize, usize)> {
     compact_context(chat, id).await
 }
 
-/// 轮间压缩的状态：用于识别「压缩没效果」并停下来。
-#[derive(Default)]
-struct CompactState {
-    /// 上次压缩前的用量，0 表示还没压过。
-    last_before: u64,
-    /// 已判定压缩无效（上下文主体是 system prompt），本回合不再尝试。
-    gave_up: bool,
+/// 轮间压缩后在保留区前插入的提示：让消息序列以 user 开头，
+/// 同时提醒模型更早的进展已经写进 system prompt 里的历史记忆。
+const COMPACT_NOTICE: &str =
+    "（更早的对话已压缩进历史记忆，沿用已有进度继续，不要重复已完成的操作）";
+
+/// 轮间压缩后至少能丢掉的上下文占比（百分比）。
+///
+/// 一直调用工具时每轮都能丢掉一轮旧工具调用，但如果可丢的部分很小，
+/// 压缩换来的空间不如一次摘要请求的代价，跳过本轮等历史再长一点。
+const MIN_COMPACT_PERCENT: usize = 25;
+
+/// 消息在 prompt 里的大致体积（按 JSON 字符数计）。
+fn json_chars(value: &Value) -> usize {
+    value.to_string().chars().count()
 }
 
 /// 轮间钩子：一个回合里连续跑工具时，用量超阈值就地压缩。
@@ -176,7 +183,6 @@ async fn round_compact(
     id: &str,
     messages: Vec<Value>,
     usage: Value,
-    state: &Mutex<CompactState>,
 ) -> Option<Vec<Value>> {
     let limit = effective_context_window(chat, id);
     if limit == 0 {
@@ -184,37 +190,33 @@ async fn round_compact(
     }
     let used = usage["total_tokens"].as_u64().unwrap_or(0);
     if used <= limit {
-        // 已经压到阈值以内，重置状态，之后涨上来还能再压
-        *state.lock().await = CompactState::default();
         return None;
     }
 
-    {
-        let st = state.lock().await;
-        if st.gave_up {
-            return None;
-        }
-        // 上次压缩后用量几乎没降：说明大头是 system prompt，再压也没用
-        if st.last_before > 0 && used * 10 >= st.last_before * 9 {
-            log::warn(
-                "subagent",
-                format!(
-                    "子代理 {id} 压缩后用量仍在 {used}（阈值 {limit}），停止轮间压缩：上下文主体是 system prompt"
-                ),
-            );
-            drop(st);
-            state.lock().await.gave_up = true;
-            return None;
-        }
-    }
-    let system = messages.first().cloned()?;
     let history = messages.get(1..).unwrap_or_default().to_vec();
 
-    // 保住本轮的工具调用与结果，避免模型重复执行有副作用的工具
-    let keep = compact::keep_last_turn(&history);
+    // 保住最近的工具调用与结果，避免模型重复执行有副作用的工具
+    let keep = compact::keep_recent_turns(&history, 1);
+    if keep.is_empty() || keep.len() >= history.len() {
+        // 历史里还没有可丢掉的旧工具轮，等下一轮再说
+        return None;
+    }
+
+    // 可丢掉的旧内容占比太低时跳过，避免每轮工具都花一次摘要请求
+    let keep_chars: usize = keep.iter().map(json_chars).sum();
+    let total_chars: usize = messages.iter().map(json_chars).sum();
+    if total_chars > 0 && keep_chars * 100 > total_chars * (100 - MIN_COMPACT_PERCENT) {
+        log::info(
+            "subagent",
+            format!(
+                "子代理 {id} 用量 {used} 超过阈值 {limit}，但可丢掉的旧内容不足 {MIN_COMPACT_PERCENT}%，本轮跳过压缩"
+            ),
+        );
+        return None;
+    }
+
     match compact_messages(chat, id, &history, keep).await {
         Ok(keep) => {
-            state.lock().await.last_before = used;
             log::info(
                 "subagent",
                 format!(
@@ -224,7 +226,10 @@ async fn round_compact(
                     keep.len()
                 ),
             );
-            let mut next = vec![system];
+            // system prompt 里带的是压缩前的记忆，压缩后必须重建，
+            // 否则新摘要要等下一次 `subagent` 调用才生效
+            let mut next = vec![json!({ "role": "system", "content": system_prompt(chat, id) })];
+            next.push(json!({ "role": "user", "content": COMPACT_NOTICE }));
             next.extend(keep);
             Some(next)
         }
@@ -517,15 +522,13 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     let done_key = key.clone();
     let hook_chat = chat.to_string();
     let hook_id = id.to_string();
-    let compact_state = Arc::new(Mutex::new(CompactState::default()));
     let mut handle = Box::pin(tokio::spawn(async move {
         let _guard = guard;
         // 轮间钩子：让长任务在一个回合内也能按需压缩
         let hook = move |messages: Vec<Value>, usage: Value| {
             let chat = hook_chat.clone();
             let id = hook_id.clone();
-            let state = compact_state.clone();
-            Box::pin(async move { round_compact(&chat, &id, messages, usage, &state).await })
+            Box::pin(async move { round_compact(&chat, &id, messages, usage).await })
                 as std::pin::Pin<
                     Box<dyn std::future::Future<Output = Option<Vec<Value>>> + Send + 'static>,
                 >

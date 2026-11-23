@@ -128,18 +128,29 @@ pub async fn summarize(memory: &str, messages: &[Value]) -> Result<String> {
     Ok(summary)
 }
 
-/// 压缩后保留「最后一条用户消息及其之后的全部消息」。
+/// 压缩后保留末尾 `turns` 轮「assistant(tool_calls) + tool(...)」交互。
 ///
-/// 轮间压缩发生在工具执行之后，只留最后一条 user 会把本轮
-/// `assistant(tool_calls) + tool(...)` 整段丢掉，模型会重复执行同一工具。
-pub fn keep_last_turn(messages: &[Value]) -> Vec<Value> {
-    match messages
-        .iter()
-        .rposition(|m| m["role"].as_str() == Some("user"))
-    {
-        Some(idx) => messages[idx..].to_vec(),
-        None => messages.last().cloned().into_iter().collect(),
+/// 一直调用工具的子代理在一个回合里能跑几十轮，如果像原来那样保留
+/// 「最后一条 user 之后的全部消息」，保留区就是整段历史，压缩等于什么都没做。
+/// 这里按工具轮切：最近的工具轮原样保留（模型能看到刚执行过什么，不会重复执行
+/// 有副作用的工具），更早的内容全部进摘要。
+///
+/// 返回空表示历史里不足 `turns` 轮工具调用，没有可压缩的内容。
+pub fn keep_recent_turns(messages: &[Value], turns: usize) -> Vec<Value> {
+    let mut seen = 0;
+    for (idx, message) in messages.iter().enumerate().rev() {
+        let is_tool_turn = message["role"].as_str() == Some("assistant")
+            && message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty());
+        if is_tool_turn {
+            seen += 1;
+            if seen == turns {
+                return messages[idx..].to_vec();
+            }
+        }
     }
+    Vec::new()
 }
 
 /// 压缩后应当保留的消息：最后一条用户消息。
