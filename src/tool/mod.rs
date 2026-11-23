@@ -8,7 +8,6 @@ pub mod file;
 mod memory;
 pub mod send;
 pub mod subagent;
-pub mod task;
 pub mod view_image;
 
 use std::sync::Arc;
@@ -178,7 +177,7 @@ impl ToolRegistry {
                 Box::new(file::FileTool),
                 Box::new(file::EditTool),
                 Box::new(exec::ExecTool),
-                Box::new(task::TaskTool),
+                Box::new(exec::TaskTool),
                 Box::new(send::SendTool),
                 Box::new(subagent::SubagentTool),
                 Box::new(subagent::OpSubagentTool),

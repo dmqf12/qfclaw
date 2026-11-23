@@ -68,7 +68,7 @@ fn now() -> u64 {
 
 /// 空状态结构。
 fn empty_info() -> Value {
-    json!({ "create_time": now(), "title": "", "usage": {} })
+    json!({ "create_time": now(), "title": "", "usage": {}, "extra": false })
 }
 
 /// 原子写入 JSON（临时文件 + rename）。
@@ -102,6 +102,9 @@ fn normalize_info(mut info: Value) -> Value {
     }
     if !info["usage"].is_object() {
         info["usage"] = json!({});
+    }
+    if info["extra"].as_bool().is_none() {
+        info["extra"] = json!(false);
     }
     info
 }
@@ -291,6 +294,16 @@ pub fn status(chat: &str) -> (String, u64) {
         meta["title"].as_str().unwrap_or_default().to_string(),
         meta["usage"]["total_tokens"].as_u64().unwrap_or(0),
     )
+}
+
+/// 当前会话是否启用 `extra.md` 提示词（默认关闭）。
+pub fn extra_enabled(chat: &str) -> bool {
+    info(chat)["extra"].as_bool().unwrap_or(false)
+}
+
+/// 设置当前会话是否启用 `extra.md` 提示词。
+pub fn set_extra(chat: &str, on: bool) -> Result<()> {
+    update_info(chat, |info| info["extra"] = json!(on))
 }
 
 /// 重置对话：清空历史与 usage，重置创建时间；话题标题保留。

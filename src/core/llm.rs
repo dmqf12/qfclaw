@@ -143,13 +143,14 @@ pub fn usage_brief(usage: &Value) -> String {
     )
 }
 
-/// 基础 system 提示（Agent / User）。
-pub fn build_base_prompt() -> String {
-    let files = [
-        "../config/Agent.md",
-        "../config/User.md",
-        "../config/extra.md",
-    ];
+/// 基础 system 提示（Agent / User，可选 extra）。
+///
+/// `extra` 为该会话的 `/extra` 开关：关着时不拼 `extra.md`（默认关闭）。
+pub fn build_base_prompt(extra: bool) -> String {
+    let mut files = vec!["../config/Agent.md", "../config/User.md"];
+    if extra {
+        files.push("../config/extra.md");
+    }
     files
         .iter()
         .filter_map(|f| fs::read_to_string(f).ok())
@@ -159,7 +160,7 @@ pub fn build_base_prompt() -> String {
 
 /// 主代理的 system 提示：基础提示 + 该会话的长期记忆。
 pub fn build_system_prompt(chat: &str) -> String {
-    let mut prompt = build_base_prompt();
+    let mut prompt = build_base_prompt(session::extra_enabled(chat));
 
     // 压缩摘要（历史记忆）
     let memory = session::memory(chat);

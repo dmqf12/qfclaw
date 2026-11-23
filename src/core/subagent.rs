@@ -26,6 +26,7 @@ use tokio::sync::Mutex;
 use super::agent::{LoopResult, run_loop};
 use super::compact;
 use super::llm::{ChatRequest, build_base_prompt};
+use super::session;
 use crate::config::ModelConfig;
 use crate::log;
 use crate::tool::{ToolContext, registry};
@@ -439,7 +440,7 @@ fn system_prompt(chat: &str, id: &str) -> String {
         "{}\n\n## 子代理\n你是子代理 {id}，独立完成交给你的任务。\n\
          - 你看不到主对话，信息不足时按最合理的假设处理，不要反问。\n\
          - 只输出结论与必要证据，不寒暄。",
-        build_base_prompt()
+        build_base_prompt(session::extra_enabled(chat))
     );
     let memory = memory(chat, id);
     if !memory.trim().is_empty() {

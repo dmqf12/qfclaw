@@ -205,6 +205,39 @@ pub async fn exec_cmd(channel: Arc<dyn Channel>, chat_id: &str, cmd_text: &str) 
         return Ok(());
     }
 
+    // extra.md 提示词开关：按会话保存，默认关闭
+    if cmd_text == "/extra" || cmd_text.starts_with("/extra ") {
+        let arg = cmd_text.strip_prefix("/extra").unwrap_or_default().trim();
+        match arg {
+            "" => {
+                let text = format!(
+                    "🧩 extra.md 提示词：{}\n开启后本会话的系统提示会额外带上 config/extra.md",
+                    if session::extra_enabled(chat_id) {
+                        "已开启"
+                    } else {
+                        "已关闭（默认）"
+                    }
+                );
+                let keyboard = vec![vec![
+                    Button::new("开启", "extra_on"),
+                    Button::new("关闭", "extra_off"),
+                ]];
+                channel
+                    .send(OutboundMessage::text(chat_id.to_string(), &text).buttons(keyboard))
+                    .await?;
+            }
+            "on" | "off" => {
+                let on = arg == "on";
+                session::set_extra(chat_id, on)?;
+                reply(&channel, chat_id, &extra_reply(on)).await?;
+            }
+            _ => {
+                reply(&channel, chat_id, "❌ 用法：/extra [on|off]").await?;
+            }
+        }
+        return Ok(());
+    }
+
     Ok(())
 }
 
@@ -240,6 +273,17 @@ pub async fn deal_callback(channel: Arc<dyn Channel>, chat_id: &str, cb: &Callba
         return Ok(());
     }
 
+    // extra.md 提示词开关按钮
+    if data == "extra_on" || data == "extra_off" {
+        let on = data == "extra_on";
+        session::set_extra(chat_id, on)?;
+        let _ = channel.delete(chat_id, &cb.msg_id).await;
+        let _ = channel
+            .send(OutboundMessage::text(chat_id.to_string(), &extra_reply(on)).ttl(3))
+            .await;
+        return Ok(());
+    }
+
     // 一级按钮：关闭推理
     if data == "reasoning_disabled" {
         save_reasoning("disabled", None)?;
@@ -253,6 +297,15 @@ pub async fn deal_callback(channel: Arc<dyn Channel>, chat_id: &str, cb: &Callba
         done(&channel, chat_id, &cb.msg_id).await;
     }
     Ok(())
+}
+
+/// extra.md 开关回执。
+fn extra_reply(on: bool) -> String {
+    if on {
+        "🧩 extra.md 提示词已开启，下一条消息生效".to_string()
+    } else {
+        "🧩 extra.md 提示词已关闭，下一条消息生效".to_string()
+    }
 }
 
 /// 上下文窗口设置成功的回执。

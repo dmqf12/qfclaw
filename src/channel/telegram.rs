@@ -134,6 +134,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stop", "🛑停止当前任务"),
     ("context", "📏设置上下文窗口"),
     ("reasoning", "🧠选择推理模式"),
+    ("extra", "🧩开关 extra 提示词"),
     ("restart", "🔄重新启动网关"),
 ];
 

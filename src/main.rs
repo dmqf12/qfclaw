@@ -187,6 +187,7 @@ async fn handle_msg(channel: Arc<dyn Channel>, mut rx: mpsc::Receiver<InboundMes
             "/status",
             "/reasoning",
             "/context",
+            "/extra",
         ]
         .iter()
         .any(|cmd| msg.content.starts_with(cmd))
