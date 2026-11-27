@@ -56,6 +56,15 @@ fn fold_markdown_parts(text: &str, max: usize) -> Vec<String> {
             piece.push(next);
             width += next.len_utf16();
         }
+        // 换行后面紧跟的 `>` 是渲染时注入的引用标记，必须跟换行留在同一段：
+        // 拆开的话下一段会以 `>` 开头，渲染成嵌套引用，整条消息解析失败
+        if c == '\n'
+            && chars.peek() == Some(&'>')
+            && let Some(next) = chars.next()
+        {
+            piece.push(next);
+            width += next.len_utf16();
+        }
         if units + width + shell > max && !buf.is_empty() {
             blocks.push(std::mem::take(&mut buf));
             units = 0;
@@ -73,7 +82,7 @@ fn fold_markdown_parts(text: &str, max: usize) -> Vec<String> {
 }
 
 fn split_message(text: &str, max: usize) -> Vec<String> {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     for part in text.split(CUT_TAG) {
         let part = part.trim();
         if part.is_empty() {
@@ -103,6 +112,10 @@ fn split_message(text: &str, max: usize) -> Vec<String> {
             parts.push(buf);
         }
     }
+    // 全是空白（或只含 <cut/>）时退回原文：报"不能发送空消息"会让用户以为对话失败
+    if parts.is_empty() && !text.is_empty() {
+        parts.push(text.to_string());
+    }
     parts
 }
 
@@ -121,22 +134,6 @@ struct PendingFile {
     name: String,
     kind: &'static str,
 }
-
-/// Bot 菜单里的指令（硬编码，避免与配置文件不同步）。
-///
-/// 顺序即 Telegram 客户端里展示的顺序；新增指令时这里和
-/// `main::handle_msg` 的分发列表要一起改。
-const COMMANDS: &[(&str, &str)] = &[
-    ("new", "✅开启新对话"),
-    ("clear", "🧹删除当前对话"),
-    ("status", "📊查看当前状态"),
-    ("compact", "🗜压缩上下文"),
-    ("stop", "🛑停止当前任务"),
-    ("context", "📏设置上下文窗口"),
-    ("reasoning", "🧠选择推理模式"),
-    ("extra", "🧩开关 extra 提示词"),
-    ("restart", "🔄重新启动网关"),
-];
 
 /// 把会话键拆成 `(chat_id, 话题 ID)`。
 ///
@@ -166,6 +163,26 @@ pub struct TelegramChannel {
     /// 白名单用户 ID（可配置多个）。
     allow_user_ids: Vec<String>,
     client: Client,
+}
+
+/// Bot API 里可以安全重试的方法：重试不会产生重复消息。
+fn is_idempotent(method: &str) -> bool {
+    matches!(
+        method,
+        "getUpdates"
+            | "getFile"
+            | "editMessageText"
+            | "deleteMessage"
+            | "answerCallbackQuery"
+            | "setMyCommands"
+            | "sendChatAction"
+    )
+}
+
+/// 包一层 reqwest 错误：它的 `Display` 带完整 URL，而 Bot API 的 URL 含 token，
+/// 直接 `?` 上抛就会把 token 永久写进日志。
+fn http_error(context: &str, e: reqwest::Error) -> anyhow::Error {
+    anyhow!("{context}: {}", e.without_url())
 }
 
 impl TelegramChannel {
@@ -202,29 +219,50 @@ impl TelegramChannel {
     }
 
     /// 调用 Bot API，成功时返回完整响应。
+    ///
+    /// 429 / 5xx 是临时故障（长回复连发分段时很容易触发限流），
+    /// 退避后重试一次；否则 `send_parts` 会回滚已发出的分段，用户一条都收不到。
     async fn api(&self, method: &str, body: &Value) -> Result<Value> {
         let url = format!("{}{}/{}", self.base_url, self.token, method);
-        let resp = self.client.post(url).json(body).send().await?;
-        let value: Value = resp.json().await?;
-        if value["ok"].as_bool() == Some(true) {
-            Ok(value)
-        } else {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let resp = self
+                .client
+                .post(&url)
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| http_error("请求 Telegram 失败", e))?;
+            let status = resp.status();
+            // 5xx 只对幂等方法重试：SendMessage 之类被网关重放过一次，
+            // 再重试就会在聊天里留下两条一模一样的消息
+            let retryable =
+                status.as_u16() == 429 || (status.is_server_error() && is_idempotent(method));
+            if retryable && attempt < 2 {
+                log::warn("tg", format!("{method} 返回 HTTP {status}，2 秒后重试一次"));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| http_error("解析 Telegram 响应失败", e))?;
+            if value["ok"].as_bool() == Some(true) {
+                return Ok(value);
+            }
             bail!("Telegram API {} 失败: {}", method, value)
         }
     }
-    /// 答复按钮回调，消除客户端 loading 状态。
-    async fn answer_callback(&self, callback_id: &str) {
-        let _ = self
-            .api(
-                "answerCallbackQuery",
-                &json!({ "callback_query_id": callback_id }),
-            )
-            .await;
-    }
 
-    /// 文件下载 URL 前缀：把 `.../bot` 换成 `.../file/bot`。
+    /// 文件下载 URL 前缀：`.../bot` → `.../file/bot`，其它形式按 `<base>/file` 推导。
     fn file_base(&self) -> String {
-        self.base_url.replace("/bot", "/file/bot")
+        let base = self.base_url.trim_end_matches('/');
+        match base.strip_suffix("/bot") {
+            Some(head) => format!("{head}/file/bot"),
+            // 自建 API 常把 base_url 配到根路径（不带 /bot）
+            None => format!("{base}/file"),
+        }
     }
 
     /// 下载一个附件到 `files/`，返回相对工作目录的路径。
@@ -239,7 +277,12 @@ impl TelegramChannel {
             .ok_or_else(|| anyhow!("getFile 未返回 file_path"))?;
 
         let url = format!("{}{}/{}", self.file_base(), self.token, remote);
-        let mut resp = self.client.get(url).send().await?;
+        let mut resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| http_error("下载文件失败", e))?;
         if !resp.status().is_success() {
             bail!("下载失败：HTTP {}", resp.status());
         }
@@ -247,15 +290,27 @@ impl TelegramChannel {
         tokio::fs::create_dir_all(FILES_DIR).await?;
         let dest = format!("{FILES_DIR}/{stem}-{}", sanitize_name(&file.name));
         let mut out = tokio::fs::File::create(&dest).await?;
-        let mut written: u64 = 0;
         // 分块写盘：避免大文件整个读进内存
-        while let Some(chunk) = resp.chunk().await? {
-            written += chunk.len() as u64;
-            if written > MAX_DOWNLOAD_BYTES {
-                let _ = tokio::fs::remove_file(&dest).await;
-                bail!("文件超过 20MB，Telegram 不允许机器人下载");
+        let written = async {
+            let mut written: u64 = 0;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| http_error("读取下载数据失败", e))?
+            {
+                written += chunk.len() as u64;
+                if written > MAX_DOWNLOAD_BYTES {
+                    bail!("文件超过 20MB，Telegram 不允许机器人下载");
+                }
+                out.write_all(&chunk).await?;
             }
-            out.write_all(&chunk).await?;
+            Ok::<u64, anyhow::Error>(written)
+        }
+        .await;
+        if let Err(e) = written {
+            // 中途失败要删掉半截文件，否则 files/ 下会留下"看起来有效"的残文件
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err(e);
         }
         Ok(InboundFile {
             path: dest,
@@ -274,6 +329,11 @@ impl TelegramChannel {
     /// 会缓存文件的 `file_id`（见 [`FILE_ID_PATH`]）：内容哈希未变时直接复用
     /// `file_id` 发送，免去重复上传；新上传的 `file_id` 在后台异步落盘。
     pub async fn send_file(&self, key: &str, path: &str) -> Result<MsgId> {
+        // 路径由模型给出：挡住明显的配置/密钥文件，
+        // 避免提示注入下把 token、私钥原样发到聊天里
+        if crate::util::denied_path(path) {
+            bail!("拒绝发送敏感路径: {path}");
+        }
         let (chat_id, thread) = split_chat(key);
         let (method, field) = media_method(path);
         let size = tokio::fs::metadata(path).await?.len();
@@ -304,7 +364,7 @@ impl TelegramChannel {
                 body.insert("message_thread_id".into(), json!(t));
             }
             let value = self.api(method, &Value::Object(body)).await?;
-            return Ok(msg_id(&value));
+            return msg_id(&value);
         }
 
         let file_name = std::path::Path::new(path)
@@ -330,9 +390,11 @@ impl TelegramChannel {
             .post(url)
             .multipart(form)
             .send()
-            .await?
+            .await
+            .map_err(|e| http_error("上传文件失败", e))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| http_error("解析上传响应失败", e))?;
         if value["ok"].as_bool() != Some(true) {
             bail!("Telegram {} 失败: {}", method, value)
         }
@@ -341,7 +403,7 @@ impl TelegramChannel {
             let (path, hash) = (path.to_string(), hash);
             tokio::spawn(async move { save_file_id(path, hash, file_id).await });
         }
-        Ok(msg_id(&value))
+        msg_id(&value)
     }
 
     /// 发送单条文本（调用方保证长度不超限）。
@@ -362,7 +424,9 @@ impl TelegramChannel {
             // 调用方（`send`）已按 `fold_markdown_parts` 渲染好，这里不再转义
             body["text"] = json!(text);
             body["parse_mode"] = json!("MarkdownV2");
-        } else if msg.kind == MsgKind::Text {
+        } else if msg.kind == MsgKind::Text && (msg.buttons.is_empty() || !with_buttons) {
+            // 只有真正带键盘的那一段才跳过 Markdown（解析失败会连带丢键盘）；
+            // 多段消息的前面几段没有键盘，照常解析
             body["parse_mode"] = json!("Markdown");
         }
         if with_buttons && !msg.buttons.is_empty() {
@@ -371,15 +435,20 @@ impl TelegramChannel {
         let resp = match self.api("SendMessage", &body).await {
             Ok(r) => r,
             Err(e) => {
-                if e.to_string().contains("parse") {
-                    body["parse_mode"] = json!("");
+                // 折叠消息的正文是转义后的串：这里降级会把满屏反斜杠发给用户，
+                // 交给 send() 回滚后用原文按纯文本重发
+                if e.to_string().contains("parse") && !msg.fold {
+                    // 空字符串也会被部分 API 当成非法 parse_mode，直接移除字段
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("parse_mode");
+                    }
                     self.api("SendMessage", &body).await?
                 } else {
                     bail!(e)
                 }
             }
         };
-        let id = msg_id(&resp);
+        let id = msg_id(&resp)?;
         if let Some(ttl) = msg.ttl {
             self.delete_after(&msg.chat_id, &id, ttl);
         }
@@ -396,10 +465,14 @@ impl TelegramChannel {
         let parts_key = format!("{key}|{msg_id}");
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(secs)).await;
-            let ids = match PARTS.lock().await.remove(&parts_key) {
-                Some(ids) => ids,
-                None => vec![msg_id],
+            // 分段记录可能来自更早的发送（消息被编辑过），这里保证目标 id 一定在列表里
+            let mut ids = match PARTS.lock().await.remove(&parts_key) {
+                Some((ids, _)) => ids,
+                None => Vec::new(),
             };
+            if !ids.contains(&msg_id) {
+                ids.push(msg_id);
+            }
             for id in ids {
                 let _ = client
                     .post(&url)
@@ -409,14 +482,113 @@ impl TelegramChannel {
             }
         });
     }
+    /// 依次发送各分段（按钮只挂最后一段），任一段失败就回滚已发出的部分。
+    async fn send_parts(
+        &self,
+        msg: &OutboundMessage,
+        parts: &[String],
+        last: &str,
+    ) -> Result<Vec<MsgId>> {
+        let mut ids = Vec::with_capacity(parts.len() + 1);
+        for part in parts {
+            match self.send_text(msg, part, false).await {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    self.rollback(msg, &ids).await;
+                    return Err(e);
+                }
+            }
+        }
+        match self.send_text(msg, last, true).await {
+            Ok(id) => ids.push(id),
+            Err(e) => {
+                self.rollback(msg, &ids).await;
+                return Err(e);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// 纯文本重发：不解析 Markdown、不折叠。
+    async fn send_plain(&self, msg: &OutboundMessage) -> Result<MsgId> {
+        let parts = split_message(&msg.content, MAX_MESSAGE_UNITS);
+        let last = parts
+            .last()
+            .cloned()
+            .ok_or_else(|| anyhow!("不能发送空消息"))?;
+        let heads = &parts[..parts.len().saturating_sub(1)];
+        let mut ids: Vec<MsgId> = Vec::with_capacity(parts.len());
+        for part in heads {
+            match self.send_plain_text(msg, part, false).await {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    self.rollback(msg, &ids).await;
+                    return Err(e);
+                }
+            }
+        }
+        match self.send_plain_text(msg, &last, true).await {
+            Ok(id) => ids.push(id),
+            Err(e) => {
+                self.rollback(msg, &ids).await;
+                return Err(e);
+            }
+        }
+        let last_id = ids.last().cloned().unwrap_or_default();
+        self.register_parts(&msg.chat_id, &ids).await;
+        Ok(last_id)
+    }
+
+    /// 不转义、不带 parse_mode 的单条发送。
+    async fn send_plain_text(
+        &self,
+        msg: &OutboundMessage,
+        text: &str,
+        with_buttons: bool,
+    ) -> Result<MsgId> {
+        let (chat_id, thread) = split_chat(&msg.chat_id);
+        let mut body = json!({ "chat_id": chat_id, "text": text });
+        if let Some(t) = thread {
+            body["message_thread_id"] = json!(t);
+        }
+        if with_buttons && !msg.buttons.is_empty() {
+            body["reply_markup"] = json!({ "inline_keyboard": buttons_json(&msg.buttons) });
+        }
+        let resp = self.api("SendMessage", &body).await?;
+        let id = msg_id(&resp)?;
+        if let Some(ttl) = msg.ttl {
+            self.delete_after(&msg.chat_id, &id, ttl);
+        }
+        Ok(id)
+    }
+
+    /// 删除已发出的分段，个别失败不影响错误返回。
+    async fn rollback(&self, msg: &OutboundMessage, ids: &[MsgId]) {
+        for id in ids {
+            let _ = self.delete(&msg.chat_id, id).await;
+        }
+    }
+
+    /// 登记分段：删除最后一段时，前面的分段要一起删。
+    async fn register_parts(&self, chat_id: &str, ids: &[MsgId]) {
+        if ids.len() <= 1 {
+            return;
+        }
+        let key = format!("{chat_id}|{}", ids.last().cloned().unwrap_or_default());
+        let mut map = PARTS.lock().await;
+        // 惰性淘汰：超过保留时长的条目在下次登记时清掉，避免表无限增长
+        map.retain(|_, (_, at)| at.elapsed() < PARTS_TTL);
+        map.insert(key, (ids.to_vec(), std::time::Instant::now()));
+    }
 }
 
 #[async_trait]
 impl Channel for TelegramChannel {
     async fn init(&self) -> Result<()> {
-        let commands: Vec<Value> = COMMANDS
+        // 菜单直接从指令表生成：新增指令只改 command_spec 一处
+        let commands: Vec<Value> = crate::command_spec::SPECS
             .iter()
-            .map(|(command, description)| json!({ "command": command, "description": description }))
+            .map(|spec| json!({ "command": spec.name, "description": spec.desc }))
             .collect();
         self.api("setMyCommands", &json!({ "commands": commands }))
             .await?;
@@ -425,12 +597,14 @@ impl Channel for TelegramChannel {
 
     async fn run(&self, tx: mpsc::Sender<InboundMessage>) -> Result<()> {
         let mut offset: i64 = 1;
+        // 网络故障时的退避秒数：从 1 秒翻倍到 30 秒，成功后重置
+        let mut backoff_secs: u64 = 1;
         loop {
             let url = format!(
                 "{}{}/getUpdates?limit=10&offset={}&timeout=60",
                 self.base_url, self.token, offset
             );
-            match self
+            let wait = match self
                 .client
                 .get(&url)
                 .timeout(Duration::from_secs(65))
@@ -439,18 +613,48 @@ impl Channel for TelegramChannel {
             {
                 Ok(resp) => match resp.json::<Value>().await {
                     Ok(json) => {
-                        if let Some(results) = json["result"].as_array() {
+                        if json["ok"].as_bool() != Some(true) {
+                            let code = json["error_code"].as_i64().unwrap_or(0);
+                            let desc = json["description"].as_str().unwrap_or("未知错误");
+                            // token 失效 / 另一个实例在轮询：重试没有意义，
+                            // 直接退出让服务按 on-failure 重启
+                            if code == 401 || code == 409 {
+                                bail!("getUpdates 被拒（{code}）：{desc}");
+                            }
+                            if code == 429 {
+                                let wait = json["parameters"]["retry_after"]
+                                    .as_u64()
+                                    .unwrap_or(backoff_secs)
+                                    .clamp(1, 60);
+                                log::warn("tg", format!("触发限流，{wait}s 后重试：{desc}"));
+                                Duration::from_secs(wait)
+                            } else {
+                                log::warn(
+                                    "tg",
+                                    format!(
+                                        "拉取新消息被拒（{code}）：{desc}，{backoff_secs}s 后重试"
+                                    ),
+                                );
+                                let wait = Duration::from_secs(backoff_secs);
+                                backoff_secs = (backoff_secs * 2).min(30);
+                                wait
+                            }
+                        } else {
+                            backoff_secs = 1;
+                            let results = json["result"].as_array().cloned().unwrap_or_default();
                             for update in results {
                                 if let Some(id) = update["update_id"].as_i64() {
                                     offset = id + 1;
                                 }
-                                // 回调需要立即回执，否则客户端一直转圈
-                                if let Some(cq) = update.get("callback_query")
-                                    && let Some(cid) = cq["id"].as_str()
+                                // 解析不出业务消息的回调（inline 结果等）也要回一次，
+                                // 否则客户端按钮永远在转圈
+                                if parse_update(&update).is_none()
+                                    && let Some(callback_id) =
+                                        update["callback_query"]["id"].as_str()
                                 {
-                                    self.answer_callback(cid).await
+                                    let _ = self.ack(callback_id, "").await;
                                 }
-                                if let Some((mut msg, pending)) = parse_update(update) {
+                                if let Some((mut msg, pending)) = parse_update(&update) {
                                     let prefix = update["update_id"].as_i64().unwrap_or(0);
                                     for (index, file) in pending.iter().enumerate() {
                                         let stem = format!("{prefix}-{}", index + 1);
@@ -477,16 +681,34 @@ impl Channel for TelegramChannel {
                                             }
                                         }
                                     }
-                                    let _ = tx.send(msg).await;
+                                    // 下游关闭说明上层已换代/退出，继续拉取只会不断丢消息
+                                    tx.send(msg).await.map_err(|_| anyhow!("消息通道已关闭"))?;
                                 }
                             }
+                            Duration::from_millis(100)
                         }
                     }
-                    Err(e) => log::warn("tg", format!("解析新消息失败：{e}")),
+                    Err(e) => {
+                        log::warn("tg", format!("解析新消息失败：{e}，{backoff_secs}s 后重试"));
+                        let wait = Duration::from_secs(backoff_secs);
+                        backoff_secs = (backoff_secs * 2).min(30);
+                        wait
+                    }
                 },
-                Err(e) => log::warn("tg", format!("拉取新消息失败（稍后重试）：{e}")),
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(e) => {
+                    log::warn(
+                        "tg",
+                        format!(
+                            "拉取新消息失败（{backoff_secs}s 后重试）：{}",
+                            http_error("请求失败", e)
+                        ),
+                    );
+                    let wait = Duration::from_secs(backoff_secs);
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    wait
+                }
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -518,34 +740,19 @@ impl Channel for TelegramChannel {
             brief.push_str(" 折叠");
         }
         log::info("tg", brief);
-        let mut ids = Vec::with_capacity(parts.len() + 1);
-        for part in &parts {
-            match self.send_text(&msg, part, false).await {
-                Ok(id) => ids.push(id),
-                Err(e) => {
-                    // 中途失败：把已发出的分段登记好并删除，避免留下半截消息
-                    if !ids.is_empty() {
-                        let last_id = ids.last().cloned().unwrap_or_default();
-                        PARTS
-                            .lock()
-                            .await
-                            .insert(format!("{}|{last_id}", msg.chat_id), ids);
-                        self.delete_after(&msg.chat_id, &last_id, 0);
-                    }
-                    return Err(e);
-                }
+
+        let ids = match self.send_parts(&msg, &parts, &last).await {
+            Ok(ids) => ids,
+            // 折叠正文是转义后的串，直接降级会吐出一堆反斜杠；
+            // 已发分段已在 send_parts 里回滚，这里改用原文按纯文本整条重发
+            Err(e) if msg.fold => {
+                log::warn("tg", format!("折叠消息发送失败，改发纯文本：{e}"));
+                return self.send_plain(&msg).await;
             }
-        }
-        ids.push(self.send_text(&msg, &last, true).await?);
+            Err(e) => return Err(e),
+        };
         let last_id = ids.last().cloned().unwrap_or_default();
-        if ids.len() > 1 {
-            let mut parts_map = PARTS.lock().await;
-            // 只增不减的表：粗略设个上限，避免长期运行后无限增长
-            if parts_map.len() >= 512 {
-                parts_map.clear();
-            }
-            parts_map.insert(format!("{}|{last_id}", msg.chat_id), ids);
-        }
+        self.register_parts(&msg.chat_id, &ids).await;
         Ok(last_id)
     }
 
@@ -560,26 +767,53 @@ impl Channel for TelegramChannel {
             .parse::<i64>()
             .map_err(|_| anyhow!("无效的消息 ID: {id}"))?;
         let (chat_id, _) = split_chat(&msg.chat_id);
+        // 折叠要转义、还要包 `**>…||`，渲染后可能比原文长一倍，
+        // 所以长度要按真正发出去的文本算
+        let rendered = if msg.fold {
+            fold_markdown(&msg.content)
+        } else {
+            msg.content.clone()
+        };
+        // 编辑不能像发送那样分段：超长时直接报错，让调用方改走「删除 + 重发」
+        if text_units(&rendered) > MAX_MESSAGE_UNITS {
+            bail!("内容超过单条上限，无法编辑");
+        }
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
             "text": msg.content,
         });
         if msg.fold {
-            body["text"] = json!(fold_markdown(&msg.content));
+            body["text"] = json!(rendered);
             body["parse_mode"] = json!("MarkdownV2");
-        } else if msg.kind == MsgKind::Text {
+        } else if msg.kind == MsgKind::Text && msg.buttons.is_empty() {
+            // 带按钮的菜单不解析 Markdown：解析失败会连带把键盘丢掉
             body["parse_mode"] = json!("Markdown");
+        }
+        // 按钮必须随编辑一起下发，否则 Telegram 会把整排键盘移除
+        if !msg.buttons.is_empty() {
+            body["reply_markup"] = json!({ "inline_keyboard": buttons_json(&msg.buttons) });
         }
         match self.api("editMessageText", &body).await {
             Ok(_) => Ok(()),
             // Markdown 解析失败的降级，与 send_text 保持一致
-            Err(e) if e.to_string().contains("parse") => {
-                body["parse_mode"] = json!("");
+            // 折叠编辑失败同样不能降级成转义串：直接报错，让上层删除后重发原文
+            Err(e) if e.to_string().contains("parse") && !msg.fold => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("parse_mode");
+                }
                 self.api("editMessageText", &body).await.map(|_| ())
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn ack(&self, callback_id: &str, text: &str) -> Result<()> {
+        let mut body = json!({ "callback_query_id": callback_id });
+        if !text.is_empty() {
+            body["text"] = json!(text);
+        }
+        self.api("answerCallbackQuery", &body).await.map(|_| ())
     }
 
     async fn delete_later(&self, chat_id: &str, id: &MsgId, secs: u64) -> Result<()> {
@@ -604,18 +838,33 @@ impl Channel for TelegramChannel {
     }
 
     /// 创建论坛话题，返回 `chat_id:thread_id` 形式的新会话键。
-    async fn create_topic(&self, chat_id: &str, name: &str) -> Result<super::ChatId> {
+    ///
+    /// 普通群聊 / 私聊不支持话题，Telegram 会返回 `the chat is not a forum`：
+    /// 这只是「不支持」，返回 `Ok(None)` 让调用方退化为重置当前对话。
+    /// 其它错误（网络、权限）原样上抛——不能当成「不支持」去清用户历史。
+    async fn create_topic(&self, chat_id: &str, name: &str) -> Result<Option<super::ChatId>> {
         let (chat, _) = split_chat(chat_id);
-        let resp = self
+        let resp = match self
             .api(
                 "createForumTopic",
                 &json!({ "chat_id": chat, "name": name }),
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) if e.to_string().contains("not a forum") => {
+                log::info(
+                    "tg",
+                    format!("{} 不是论坛群组，沿用单会话", log::chat(chat_id)),
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         let thread_id = resp["result"]["message_thread_id"]
             .as_i64()
             .ok_or_else(|| anyhow!("createForumTopic 未返回 message_thread_id"))?;
-        Ok(format!("{chat}:{thread_id}"))
+        Ok(Some(format!("{chat}:{thread_id}")))
     }
 }
 
@@ -631,12 +880,17 @@ const FILE_ID_PATH: &str = "../config/telegram/file_id.json";
 /// 串行化 file_id 缓存的读改写，避免并发发送时互相覆盖。
 static FILE_ID_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
-/// 分段消息的分段 ID 表：`会话键|最后一段的 id` → 全部分段 id。
+/// 分段消息的分段 ID 表：`会话键|最后一段的 id` → （全部分段 id, 登记时间）。
 ///
 /// 一条超长消息会被拆成多条发送，`send` 只返回最后一条的 id；
 /// 删除时按这张表把前面的分段一起删掉，否则会残留。
-static PARTS: Lazy<tokio::sync::Mutex<std::collections::HashMap<String, Vec<MsgId>>>> =
+type PartsMap = std::collections::HashMap<String, (Vec<MsgId>, std::time::Instant)>;
+
+static PARTS: Lazy<tokio::sync::Mutex<PartsMap>> =
     Lazy::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 分段表条目的保留时长：超过后由下一次登记惰性淘汰。
+const PARTS_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// 解析白名单配置：支持 `[123, 456]` 数组，也兼容旧的单个数字/字符串写法。
 ///
@@ -659,11 +913,12 @@ fn parse_allow_ids(value: &Value) -> Vec<String> {
 }
 
 /// 取响应里的 message_id。
-fn msg_id(value: &Value) -> MsgId {
+/// 取消息 ID：取不到就是错，返回 `"0"` 会让后续 edit/delete 作用在 0 号消息上。
+fn msg_id(value: &Value) -> Result<MsgId> {
     value["result"]["message_id"]
         .as_u64()
-        .unwrap_or(0)
-        .to_string()
+        .map(|id| id.to_string())
+        .ok_or_else(|| anyhow!("Telegram 响应缺少 message_id"))
 }
 
 /// 从发送结果里取 file_id（`photo` 是尺寸数组，取最大的一张）。
@@ -710,7 +965,7 @@ async fn save_file_id(path: String, hash: String, file_id: String) {
     if let Some(dir) = std::path::Path::new(FILE_ID_PATH).parent() {
         let _ = tokio::fs::create_dir_all(dir).await;
     }
-    if let Err(e) = tokio::fs::write(FILE_ID_PATH, cache.to_string()).await {
+    if let Err(e) = crate::util::write_json_atomic(FILE_ID_PATH, &cache) {
         log::warn("tg", format!("写入 file_id 缓存失败：{e}"));
     }
 }
@@ -737,7 +992,9 @@ fn parse_update(update: &Value) -> Option<(InboundMessage, Vec<PendingFile>)> {
     // 按钮回调
     if let Some(cq) = update.get("callback_query") {
         let user_id = cq["from"]["id"].as_i64()?;
-        let chat_id = cq["message"]["chat"]["id"].as_i64()?;
+        // 老消息 / 特殊回调可能没有 message：chat 退回用户 id（私聊），
+        // 别让整条 update 消失，否则上面的兜底 ack 也没机会执行
+        let chat_id = cq["message"]["chat"]["id"].as_i64().unwrap_or(user_id);
         let thread = cq["message"]["message_thread_id"].as_i64();
         return Some((
             InboundMessage {
@@ -745,6 +1002,7 @@ fn parse_update(update: &Value) -> Option<(InboundMessage, Vec<PendingFile>)> {
                 chat_id: join_chat(chat_id, thread),
                 content: String::new(),
                 callback: Some(Callback {
+                    id: cq["id"].as_str().unwrap_or_default().to_string(),
                     data: cq["data"].as_str().unwrap_or_default().to_string(),
                     msg_id: cq["message"]["message_id"]
                         .as_u64()
@@ -867,12 +1125,14 @@ fn media_files(message: &Value) -> Vec<PendingFile> {
 
 /// 文件名消毒：去掉路径分隔符与控制字符，限制长度。
 fn sanitize_name(name: &str) -> String {
+    // 白名单：只留字母、数字、点、下划线、连字符。
+    // 其余（空格、引号、反引号、`$`、控制字符、双向控制符）一律替换，
+    // 避免文件名被后续工具拼进命令或造成显示欺骗
     let cleaned: String = name
         .chars()
         .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' => c,
+            _ => '_',
         })
         .collect();
     let cleaned = cleaned.replace("..", "_");
@@ -907,6 +1167,9 @@ fn fold_markdown(text: &str) -> String {
 }
 
 /// 按钮转 Telegram inline_keyboard 结构。
+///
+/// Bot API 对按钮文字与 `callback_data` 都有 64 字节上限，
+/// 超限会让整条消息发送失败，这里统一截断。
 fn buttons_json(buttons: &[Vec<Button>]) -> Value {
     Value::Array(
         buttons
@@ -914,10 +1177,27 @@ fn buttons_json(buttons: &[Vec<Button>]) -> Value {
             .map(|row| {
                 Value::Array(
                     row.iter()
-                        .map(|b| json!({ "text": b.text, "callback_data": b.data }))
+                        .map(|b| {
+                            json!({
+                                "text": truncate_utf8(&b.text, 64),
+                                "callback_data": truncate_utf8(&b.data, 64)
+                            })
+                        })
                         .collect(),
                 )
             })
             .collect(),
     )
+}
+
+/// 按字节上限截断，不切断 UTF-8 字符。
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }

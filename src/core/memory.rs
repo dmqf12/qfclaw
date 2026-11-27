@@ -6,56 +6,68 @@
 //! { "next_id": 3, "items": [{ "id": "m1", "content": "...", "create_time": 1730000000 }] }
 //! ```
 //!
-//! 记忆按会话隔离，重启后仍在。
+//! 记忆按会话隔离，重启后仍在。每个会话一把独立的锁：
+//! 不同会话的记忆操作互不阻塞。
 
-use std::fs;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
-use once_cell::sync::Lazy;
 use serde_json::{Value, json};
+
+use crate::util::{JsonStore, file_key, key_lock, lock, now};
 
 const DIR: &str = "../messages/memory";
 
-/// 串行化记忆文件的读改写，避免并发写入互相覆盖。
-static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+/// 单个会话的记忆条数上限：记忆会整段拼进 system prompt，必须有界。
+const MAX_ITEMS: usize = 200;
 
-fn file_key(chat: &str) -> String {
-    chat.replace(['/', '\\'], "_")
+/// 单条记忆的字符上限。
+const MAX_ITEM_CHARS: usize = 2_000;
+
+/// 渲染进 system prompt 的总字符上限：记忆再多个也不能把上下文顶爆。
+const MAX_RENDER_CHARS: usize = 20_000;
+
+fn store(chat: &str) -> JsonStore {
+    JsonStore::new(format!("{DIR}/{}.json", file_key(chat)))
 }
 
-fn path(chat: &str) -> String {
-    format!("{DIR}/{}.json", file_key(chat))
-}
-
-fn now() -> u64 {
-    crate::util::now()
+/// 每个会话一把锁：串行化记忆文件的读改写。
+///
+/// key 带 `memory:` 前缀，与会话锁分开——压缩时会话锁里会调用
+/// [`render_all`]，两者共用一把锁会自锁。
+fn chat_lock(chat: &str) -> Arc<Mutex<()>> {
+    key_lock(&format!("memory:{}", file_key(chat)))
 }
 
 fn empty_doc() -> Value {
     json!({ "next_id": 1, "items": [] })
 }
 
-fn load(chat: &str) -> Value {
-    let file = path(chat);
-    let mut doc = match fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    {
-        Some(doc) if doc.is_object() => doc,
-        _ => empty_doc(),
-    };
+/// 读取记忆文件。
+///
+/// 读失败要往上抛：把它当成空文档，下一次 `add`/`delete` 就会用空文档覆盖原文件，
+/// 整份长期记忆会悄悄消失。
+fn load(chat: &str) -> Result<Value> {
+    let mut doc = store(chat).read_or(empty_doc)?;
     if !doc["items"].is_array() {
         doc["items"] = json!([]);
     }
     if doc["next_id"].as_u64().is_none() {
         doc["next_id"] = json!(1);
     }
-    doc
+    Ok(doc)
 }
 
-fn store(chat: &str, doc: &Value) -> Result<()> {
-    crate::util::write_json_atomic(&path(chat), doc)
+/// 删除某个会话的全部长期记忆（`/clear`、`/new` 时调用）。
+pub fn forget(chat: &str) -> Result<()> {
+    let guard = chat_lock(chat);
+    let _guard = lock(&guard);
+    match std::fs::remove_file(store(chat).path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("删除记忆失败：{e}")),
+    }
 }
 
 /// 把 `"all"` / `"m1,m2"` / `"1,2"` 解析成 id 列表。
@@ -80,21 +92,49 @@ pub fn add(chat: &str, content: &str) -> Result<String> {
     if content.is_empty() {
         return Err(anyhow!("content 不能为空"));
     }
-    let _guard = LOCK.lock().map_err(|_| anyhow!("记忆锁中毒"))?;
-    let mut doc = load(chat);
-    let seq = doc["next_id"].as_u64().unwrap_or(1);
+    if content.chars().count() > MAX_ITEM_CHARS {
+        return Err(anyhow!(
+            "单条记忆过长（{} 字符 > {MAX_ITEM_CHARS}）",
+            content.chars().count()
+        ));
+    }
+    let guard = chat_lock(chat);
+    let _guard = lock(&guard);
+    let mut doc = load(chat)?;
+    if doc["items"]
+        .as_array()
+        .is_some_and(|items| items.len() >= MAX_ITEMS)
+    {
+        return Err(anyhow!("记忆已满（{MAX_ITEMS} 条），请先删除一些"));
+    }
+    // next_id 可能与实际条目不一致（文件被外部改过）：取两者较大值，避免 id 重复
+    let max_existing = doc["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["id"].as_str())
+                .filter_map(|id| id.trim_start_matches('m').parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let seq = doc["next_id"].as_u64().unwrap_or(1).max(max_existing + 1);
     let id = format!("m{seq}");
     if let Some(items) = doc["items"].as_array_mut() {
         items.push(json!({ "id": id, "content": content, "create_time": now() }));
     }
     doc["next_id"] = json!(seq + 1);
-    store(chat, &doc)?;
+    store(chat).write(&doc)?;
     Ok(id)
 }
 
 /// 把所有记忆渲染成一段文本，供压缩时写入系统提示快照；无记忆返回空串。
 pub fn render_all(chat: &str) -> String {
-    let doc = load(chat);
+    // 读不出来就当没有记忆：这是只读渲染，不能因为一个坏文件挡住整个对话
+    let Ok(doc) = load(chat) else {
+        return String::new();
+    };
     let items = doc["items"].as_array().cloned().unwrap_or_default();
     let mut out = String::new();
     for item in items {
@@ -105,12 +145,16 @@ pub fn render_all(chat: &str) -> String {
         let id = item["id"].as_str().unwrap_or_default();
         out.push_str(&format!("- [{id}] {content}\n"));
     }
+    // 记忆会整段拼进系统提示，必须有界：超出只留前面的条目
+    if out.chars().count() > MAX_RENDER_CHARS {
+        out = crate::util::truncate_tail(&out, MAX_RENDER_CHARS);
+    }
     out.trim_end().to_string()
 }
 
 /// 按 id 取回记忆；`all` 表示全部。
 pub fn get(chat: &str, ids: &str) -> Result<String> {
-    let doc = load(chat);
+    let doc = load(chat)?;
     let items = doc["items"].as_array().cloned().unwrap_or_default();
     let wanted: Vec<String> = if ids.trim().eq_ignore_ascii_case("all") {
         items
@@ -121,6 +165,10 @@ pub fn get(chat: &str, ids: &str) -> Result<String> {
         parse_ids(ids)
     };
     if wanted.is_empty() {
+        // 传了 all 但一条记忆都没有：这是空结果，不是参数错误
+        if ids.trim().eq_ignore_ascii_case("all") {
+            return Ok("（还没有任何长期记忆）".to_string());
+        }
         return Err(anyhow!("请指定 ids，多个用逗号分隔，或传 all"));
     }
 
@@ -151,8 +199,9 @@ pub fn delete(chat: &str, ids: &str) -> Result<String> {
     if wanted.is_empty() {
         return Err(anyhow!("请指定要删除的 ids，多个用逗号分隔"));
     }
-    let _guard = LOCK.lock().map_err(|_| anyhow!("记忆锁中毒"))?;
-    let mut doc = load(chat);
+    let guard = chat_lock(chat);
+    let _guard = lock(&guard);
+    let mut doc = load(chat)?;
     let mut removed = Vec::new();
     if let Some(items) = doc["items"].as_array_mut() {
         items.retain(|item| {
@@ -165,10 +214,11 @@ pub fn delete(chat: &str, ids: &str) -> Result<String> {
             }
         });
     }
-    store(chat, &doc)?;
     if removed.is_empty() {
+        // 什么都没删：不必写回文件（否则会给没用过记忆的会话凭空建一个文件）
         return Ok(format!("🧠 没有找到记忆：{}", wanted.join("、")));
     }
+    store(chat).write(&doc)?;
     Ok(format!(
         "🗑 已删除 {} 条记忆：{}",
         removed.len(),

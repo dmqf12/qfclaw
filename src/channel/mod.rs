@@ -24,10 +24,8 @@ pub type ChatId = String;
 pub enum MsgKind {
     /// 普通文本，按 Markdown 解析。
     Text,
-    /// 纯文本，不做任何格式解析（用于指令回复等含特殊字符的内容）。
+    /// 纯文本，不做任何格式解析（指令回复、错误提示等含特殊字符的内容）。
     Plain,
-    /// 错误提示，同样不做格式解析。
-    Error,
     /// 文件。
     File,
 }
@@ -52,6 +50,8 @@ impl Button {
 /// 按钮回调（用户点击内联按钮时产生）。
 #[derive(Debug, Clone)]
 pub struct Callback {
+    /// 回调 ID（用于回应客户端，消除 loading 并显示提示）。
+    pub id: String,
     /// 按钮携带的数据。
     pub data: String,
     /// 被点击消息的 ID。
@@ -148,18 +148,28 @@ pub trait Channel: Send + Sync + 'static {
     /// 启动接收循环：持续拉取消息并推入 `tx`。
     async fn run(&self, tx: mpsc::Sender<InboundMessage>) -> Result<()>;
 
+    /// 当前会话是不是「话题」会话（论坛模式下每个话题独立成为会话）。
+    ///
+    /// 默认按会话键里有没有话题后缀判断；平台有自己的判断方式时可以覆盖。
+    fn is_topic(&self, chat_id: &str) -> bool {
+        chat_id.contains(':')
+    }
+
     /// 删除对话对应的话题（含话题内全部消息）。
     ///
-    /// 平台不支持话题、或当前会话不是话题时返回错误。
+    /// 平台不支持话题时返回错误；调用方只在 [`Channel::is_topic`] 为真时调用，
+    /// 否则就是在发一个注定失败的请求。
     async fn delete_topic(&self, _chat_id: &str) -> Result<()> {
         bail!("当前平台不支持话题")
     }
 
     /// 在支持话题（Threaded Mode）的平台创建新话题，返回新会话键。
     ///
-    /// 平台不支持时返回错误，调用方可退化为重置当前对话。
-    async fn create_topic(&self, _chat_id: &str, _name: &str) -> Result<ChatId> {
-        bail!("当前平台不支持创建话题")
+    /// `Ok(None)` 表示这个聊天不支持话题（普通群聊 / 私聊），调用方退化为
+    /// 重置当前对话；`Err` 表示真的出了故障（网络、权限），此时**不能**
+    /// 当成「不支持」去清用户历史。
+    async fn create_topic(&self, _chat_id: &str, _name: &str) -> Result<Option<ChatId>> {
+        Ok(None)
     }
 
     /// 发送消息，返回其 ID。
@@ -171,6 +181,13 @@ pub trait Channel: Send + Sync + 'static {
     /// 编辑已发送的文本消息（不支持时返回错误，调用方自行退化为新消息）。
     async fn edit(&self, _msg: &OutboundMessage, _id: &MsgId) -> Result<()> {
         bail!("当前平台不支持编辑消息")
+    }
+
+    /// 回应按钮回调：消除客户端 loading；`text` 非空时在顶部提示一句。
+    ///
+    /// 一条回调只能回应一次，业务层拿到回调后应尽快调用。
+    async fn ack(&self, _callback_id: &str, _text: &str) -> Result<()> {
+        Ok(())
     }
 
     /// 在指定秒数后删除消息（用于"结果展示 N 秒后消失"）。

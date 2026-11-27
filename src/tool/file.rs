@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 
 use async_trait::async_trait;
+use once_cell::sync::Lazy;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolContext, notify};
@@ -14,6 +15,13 @@ const MAX_READ_CHARS: usize = 80_000;
 const MAX_WRITE_CHARS: usize = 80_000;
 /// 二进制探测读取的字节数。
 const BINARY_PROBE_BYTES: u64 = 8 * 1024;
+
+/// `edit_file` 允许处理的最大文件：整份读进内存 + 生成两份副本，
+/// 太大的文件会把内存打爆，也会卡住运行时线程。
+const MAX_EDIT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 串行化「读改写」编辑，避免两个并发工具调用丢更新。
+static EDIT_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 /// 探测文件是否为二进制：包含 NUL 字节即视为二进制。
 fn is_binary(file: &str) -> Result<bool, String> {
@@ -96,6 +104,13 @@ fn read_text(file: &str, offset: Option<usize>, limit: Option<usize>) -> String 
         let entry = format!("{line_no}| {line}\n");
         let entry_chars = entry.chars().count();
         if chars + entry_chars > MAX_READ_CHARS {
+            // 单行本身就超过上限（压缩过的 JSON、单行配置）：
+            // 截断这一行显示，否则模型加 offset/limit 也永远读不到内容
+            if out.is_empty() && entry_chars > MAX_READ_CHARS {
+                let head: String = entry.chars().take(MAX_READ_CHARS).collect();
+                out.push_str(&head);
+                out.push_str("\n…（本行过长，已截断）\n");
+            }
             truncated = true;
             break;
         }
@@ -103,6 +118,10 @@ fn read_text(file: &str, offset: Option<usize>, limit: Option<usize>) -> String 
         out.push_str(&entry);
     }
 
+    // 文件读完了还没到起始行：明确告诉模型越界，别让它以为文件是空的
+    if !truncated && line_no < start {
+        return format!("❌ 起始行 {start} 超出文件末尾（共 {line_no} 行）");
+    }
     if truncated {
         out.push_str("…（已截断，可用 offset/limit 继续读取）");
     }
@@ -150,8 +169,11 @@ impl Tool for FileTool {
                 read_text(file, offset, limit)
             }
             "write" => {
-                // 模型漏传 content 时不能把已有文件清空，必须显式给空串才允许覆盖
-                if args.get("content").is_none()
+                if crate::util::denied_path(file) {
+                    return format!("❌ 拒绝写入敏感路径 {file}（配置/密钥文件，请手动修改）");
+                }
+                // content 缺失或为 null 时都不能把已有文件清空，必须显式给空串才允许覆盖
+                if args["content"].as_str().is_none()
                     && fs::metadata(file).map(|m| m.len() > 0).unwrap_or(false)
                 {
                     return format!(
@@ -178,12 +200,18 @@ impl Tool for FileTool {
                     false => preview(content, 300),
                 };
                 notify(ctx, &format!("✏️写入：{file}\n{brief}")).await;
-                match fs::write(file, content) {
+                // 与 edit_file 共用一把锁：否则「edit 读旧内容 → write 覆盖 → edit 写回」
+                // 会让写入凭空消失
+                let _guard = EDIT_LOCK.lock().await;
+                match crate::util::write_text_atomic(file, content) {
                     Ok(_) => format!("写入成功: {file}"),
                     Err(e) => format!("写入失败 {file}: {e}"),
                 }
             }
             "delete" => {
+                if crate::util::denied_path(file) {
+                    return format!("❌ 拒绝删除敏感路径 {file}（配置/密钥文件）");
+                }
                 notify(ctx, &format!("🗑️删除：{file}")).await;
                 match fs::remove_file(file) {
                     Ok(_) => format!("✅删除成功: {file}"),
@@ -228,6 +256,9 @@ impl Tool for EditTool {
         let old = args["old_string"].as_str().unwrap_or("");
         let new = args["new_string"].as_str().unwrap_or("");
 
+        if crate::util::denied_path(file) {
+            return format!("❌ 拒绝编辑敏感路径 {file}（配置/密钥文件，请手动修改）");
+        }
         if old.is_empty() {
             return "❌ old_string 不能为空".to_string();
         }
@@ -239,6 +270,16 @@ impl Tool for EditTool {
         }
         if !std::path::Path::new(file).exists() {
             return format!("❌ 文件不存在: {file}");
+        }
+        // 大小先看一眼：整个文件要读进内存，还要再生成两份副本
+        if let Ok(meta) = fs::metadata(file)
+            && meta.len() > MAX_EDIT_BYTES
+        {
+            return format!(
+                "❌ 文件过大（{:.1}MB > {}MB），edit_file 不适合改这么大的文件",
+                meta.len() as f64 / 1024.0 / 1024.0,
+                MAX_EDIT_BYTES / 1024 / 1024
+            );
         }
         match is_binary(file) {
             Err(e) => return e,
@@ -256,10 +297,27 @@ impl Tool for EditTool {
         )
         .await;
 
-        let content = match fs::read_to_string(file) {
+        let _guard = EDIT_LOCK.lock().await;
+        let raw = match fs::read_to_string(file) {
             Ok(c) => c,
             Err(e) => return format!("读取失败 {file}: {e}"),
         };
+        // CRLF 文件：读取时统一成 \n 再匹配，写回时还原，
+        // 否则模型照读到内容构造的 old_string 在 CRLF 文件里永远匹配不上
+        let crlf = raw.contains("\r\n");
+        let content = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        let old = if crlf {
+            old.replace("\r\n", "\n")
+        } else {
+            old.to_string()
+        };
+        let new = if crlf {
+            new.replace("\r\n", "\n")
+        } else {
+            new.to_string()
+        };
+        let old = old.as_str();
+        let new = new.as_str();
 
         // 定位：只允许唯一匹配，避免改错位置
         let pos = match content.matches(old).count() {
@@ -287,7 +345,12 @@ impl Tool for EditTool {
         let start = line_of(&content, pos);
         let end = start + old.lines().count().saturating_sub(1);
         let updated = content.replacen(old, new, 1);
-        match fs::write(file, updated) {
+        let updated = if crlf {
+            updated.replace('\n', "\r\n")
+        } else {
+            updated
+        };
+        match crate::util::write_text_atomic(file, &updated) {
             Ok(_) if start == end => format!("✅ 编辑成功: {file}（第 {start} 行）"),
             Ok(_) => format!("✅ 编辑成功: {file}（第 {start}-{end} 行）"),
             Err(e) => format!("写入失败 {file}: {e}"),

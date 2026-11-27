@@ -34,6 +34,10 @@ impl Tool for SendTool {
             return "❌ 子代理不能直接向用户发送文件".to_string();
         }
         let file = args["file"].as_str().unwrap_or("");
+        // 路径由模型给出：挡住配置/密钥文件，避免提示注入下把 token 发到聊天里
+        if crate::util::denied_path(file) {
+            return format!("❌ 拒绝发送敏感路径 {file}");
+        }
         notify(ctx, &format!("发送{}", file)).await;
         match ctx
             .channel

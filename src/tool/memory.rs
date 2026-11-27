@@ -3,8 +3,9 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::{Tool, ToolContext, notify};
+use super::{MAX_OUTPUT_CHARS, Tool, ToolContext, notify};
 use crate::core::memory;
+use crate::util::truncate_tail;
 
 pub struct MemoryTool;
 
@@ -49,6 +50,12 @@ impl Tool for MemoryTool {
         let ids = args["ids"].as_str().unwrap_or_default();
         let chat = ctx.chat_id.as_str();
 
+        // 子代理不允许改写主会话的长期记忆：它只负责当前任务，
+        // 读写共享记忆会把任务细节污染成长期偏好
+        if ctx.depth > 0 && action != "get" {
+            return "❌ 子代理只能读取长期记忆，不能添加或删除".to_string();
+        }
+
         match action {
             "add" => {
                 notify(ctx, &format!("🧠 记住：{content}")).await;
@@ -60,7 +67,9 @@ impl Tool for MemoryTool {
                 }
             }
             "get" => match memory::get(chat, ids) {
-                Ok(text) => text,
+                // 记忆最多 200 条 × 2000 字，一次 get all 能到 40 万字，
+                // 不截断会直接把上下文顶爆
+                Ok(text) => truncate_tail(&text, MAX_OUTPUT_CHARS),
                 Err(e) => format!("❌ 读取记忆失败: {e}"),
             },
             "delete" => {

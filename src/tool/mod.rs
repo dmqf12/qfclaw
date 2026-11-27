@@ -9,6 +9,7 @@ mod memory;
 pub mod send;
 pub mod subagent;
 pub mod view_image;
+pub mod wait;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,6 +43,12 @@ fn notify_ttl(name: &str) -> u64 {
 
 /// 回显给用户的工具结果最大字符数（给模型的完整结果不受此限制）。
 const NOTIFY_RESULT_CHARS: usize = 2_000;
+
+/// 提示消息的兜底存活时长（秒）。
+///
+/// 正常情况永远轮不到它：结果回填时会提前把这条消息删掉，
+/// 只在工具被兜底超时掐掉、结果不会回填时兜个底。
+const NOTICE_FALLBACK_TTL_SECS: u64 = 900;
 
 /// 工具执行上下文。
 pub struct ToolContext {
@@ -111,15 +118,18 @@ impl ToolContext {
     }
 
     /// 交给子代理的上下文：静默，层级 +1。
+    ///
+    /// 取消令牌与工具计数都独立：主代理 `/stop` 不该连带杀掉后台子代理正在跑的工具，
+    /// 后台子代理干活也不该让主代理的 `/stop` 误判「还有工具在跑」。
     pub fn subagent(&self) -> Self {
         Self {
             channel: self.channel.clone(),
             chat_id: self.chat_id.clone(),
-            cancel: self.cancel.clone(),
+            cancel: Arc::new(Mutex::new(CancellationToken::new())),
             silent: true,
             depth: self.depth + 1,
             images: Arc::new(Mutex::new(Vec::new())),
-            active: self.active.clone(),
+            active: Arc::new(AtomicUsize::new(0)),
             notice: Arc::new(Mutex::new(None)),
         }
     }
@@ -178,6 +188,7 @@ impl ToolRegistry {
                 Box::new(file::EditTool),
                 Box::new(exec::ExecTool),
                 Box::new(exec::TaskTool),
+                Box::new(wait::WaitTool),
                 Box::new(send::SendTool),
                 Box::new(subagent::SubagentTool),
                 Box::new(subagent::OpSubagentTool),
@@ -202,8 +213,9 @@ impl ToolRegistry {
 
     /// 按名调用工具。
     pub async fn call(&self, name: &str, args: Value, ctx: &ToolContext) -> String {
-        if ctx.depth > 0 && name == "subagent" {
-            return "❌ 子代理不能再创建子代理".to_string();
+        if ctx.depth > 0 && matches!(name, "subagent" | "op_subagent") {
+            // 子代理既不能创建子代理，也不能管理（kill/clear）别人的子代理
+            return "❌ 子代理不能创建或管理子代理".to_string();
         }
         let chat = log::chat(&ctx.chat_id);
         log::info(
@@ -247,14 +259,16 @@ pub async fn notify(ctx: &ToolContext, msg: &str) {
     if ctx.silent {
         return;
     }
-    // 不设 TTL：这条提示会在工具结束时被结果原地更新，
-    // 再由结果流程统一安排「展示 N 秒后删除」。
+    // 正常路径下这条提示会在工具结束时被结果原地更新、再由结果流程安排删除；
+    // 但工具被兜底超时掐掉或 panic 时没人回收，所以也挂一个远长于单次工具
+    // 最长时长的兜底 TTL，保证不会永久留在聊天里。
     if let Ok(id) = ctx
         .channel
         .send(
             OutboundMessage::text(ctx.chat_id.clone(), msg)
                 .kind(MsgKind::Text)
-                .fold(),
+                .fold()
+                .ttl(NOTICE_FALLBACK_TTL_SECS),
         )
         .await
     {
@@ -281,18 +295,15 @@ pub async fn notify_result(ctx: &ToolContext, name: &str, result: &str) {
         let message = OutboundMessage::text(ctx.chat_id.clone(), &text)
             .kind(MsgKind::Text)
             .fold();
-        if ctx.channel.edit(&message, &id).await.is_ok() {
-            let _ = ctx
-                .channel
-                .delete_later(&ctx.chat_id, &id, notify_ttl(name))
-                .await;
-            return;
-        }
-        // 更新失败（结果太长或平台不支持）：把旧提示一并清掉，避免残留
+        let edited = ctx.channel.edit(&message, &id).await.is_ok();
+        // 更新成功时结果就是这条消息，失败时旧提示也要清掉：两种情况都按下标删除
         let _ = ctx
             .channel
             .delete_later(&ctx.chat_id, &id, notify_ttl(name))
             .await;
+        if edited {
+            return;
+        }
     }
 
     // 兜底：提示消息已被删除或无法编辑，另发一条带 TTL 的结果消息
@@ -305,18 +316,4 @@ pub async fn notify_result(ctx: &ToolContext, name: &str, result: &str) {
                 .ttl(notify_ttl(name)),
         )
         .await;
-}
-
-/// 截断过长文本（保留最新部分）。
-pub fn truncate(text: &str, max: usize) -> String {
-    let total = text.chars().count();
-    if total <= max {
-        return text.to_string();
-    }
-    let cut = text
-        .char_indices()
-        .nth(total - max)
-        .map(|(i, _)| i)
-        .unwrap_or(text.len());
-    text[cut..].to_string()
 }

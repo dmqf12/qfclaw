@@ -28,6 +28,17 @@ fn no_color() -> bool {
     std::env::var_os("NO_COLOR").is_some()
 }
 
+/// 写一行到 stdout / stderr，写不出去（管道关闭、EPIPE）也不 panic。
+fn emit(text: &str, err: bool) {
+    use std::io::Write;
+    let mut out: Box<dyn Write> = if err {
+        Box::new(std::io::stderr())
+    } else {
+        Box::new(std::io::stdout())
+    };
+    let _ = writeln!(out, "{text}");
+}
+
 /// 信息级日志：正常流程的关键节点。
 pub fn info(tag: &str, msg: impl AsRef<str>) {
     let head = if no_color() {
@@ -35,19 +46,19 @@ pub fn info(tag: &str, msg: impl AsRef<str>) {
     } else {
         format!("{}{RESET}", paint(color(tag), &format!("[{tag}]")))
     };
-    println!("{head} {}", msg.as_ref());
+    emit(&format!("{head} {}", msg.as_ref()), false);
 }
 
 /// 警告级日志：能继续运行但值得注意的异常。
 pub fn warn(tag: &str, msg: impl AsRef<str>) {
     let line = format!("[{tag}] ⚠ {}", msg.as_ref());
-    eprintln!("{}", paint("\x1b[33m", &line));
+    emit(&paint("\x1b[33m", &line), true);
 }
 
 /// 错误级日志：操作失败。
 pub fn error(tag: &str, msg: impl AsRef<str>) {
     let line = format!("[{tag}] ✖ {}", msg.as_ref());
-    eprintln!("{}", paint("\x1b[31m", &line));
+    emit(&paint("\x1b[31m", &line), true);
 }
 
 /// 给文本包上颜色。

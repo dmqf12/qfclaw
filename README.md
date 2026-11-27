@@ -131,7 +131,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 | `/compact` | 压缩上下文：把历史总结进 `memory`，消息列表只保留最后一条用户消息 |
 | `/status` | 显示话题标题与上下文用量 |
 | `/reasoning` | 选择推理模式（隐藏 / 折叠 / 关闭 / 适应） |
-| `/context [token数]` | 查看或设置上下文压缩阈值（默认弹按钮：100K / 300K / 500K / 1M），也可 `/context 500000` 直接指定 |
+| `/context [token数]` | 查看或设置上下文压缩阈值（默认弹按钮：10万 / 30万 / 50万 / 70万 / 90万 / 100万），也可 `/context 500000` 直接指定 |
 | `/stop` | 中止当前工具调用：`exec` 转入后台继续运行（不杀进程），结果交还模型继续；可用 `op_task` 查看或终止 |
 | `/restart` | 重启服务（`systemctl --user restart qfclaw`） |
 
@@ -170,6 +170,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 | --- | --- |
 | `exec` | 执行 shell 命令。超时（默认 10s）后转入后台，返回任务 ID |
 | `op_task` | 查看后台任务输出（`check`）或终止任务（`kill`） |
+| `wait` | 等待指定秒数（`time`）后返回，`/stop` 可立即中断 |
 | `operate_file` | 读取（支持 offset/limit）、写入、删除文本文件 |
 | `edit_file` | 精确替换文件中的一段文本，`old_string` 必须唯一 |
 | `send_file` | 发送图片（≤10MB）/ 其他文件（≤50MB） |

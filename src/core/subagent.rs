@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -30,51 +31,39 @@ use super::session;
 use crate::config::ModelConfig;
 use crate::log;
 use crate::tool::{ToolContext, registry};
+use crate::util::{JsonStore, file_key, now};
 
 const DIR: &str = "../messages/subagent";
 
-/// `wait=true` 时前台最多等多久，超过就转后台继续跑。
-const WAIT_TIMEOUT_SECS: u64 = 60;
+/// 拿同一 id 的锁最多等多久：等太久纯属空转，直接告诉主代理没提交。
+const LOCK_WAIT_SECS: u64 = 10;
 
-fn now() -> u64 {
-    crate::util::now()
-}
-
-fn file_key(id: &str) -> String {
-    id.replace(['/', '\\'], "_")
-}
-
-/// 子代理文件路径：`<uid>.<topicid>.<子代理 id>.json`。
-///
-/// `chat` 为会话键（`uid` 或 `uid:topicid`），私聊补 `0` 作 topicid。
-fn path(chat: &str, id: &str) -> String {
+/// 会话键 → 文件名前缀：`123:456` → `123.456`，私聊补 `.0` 作 topicid。
+fn chat_prefix(chat: &str) -> String {
     let mut key = chat.replace(':', ".");
     if !key.contains('.') {
         key.push_str(".0");
     }
-    format!("{DIR}/{}.{}.json", key, file_key(id))
+    key
+}
+
+/// 子代理文件路径：`<uid>.<topicid>.<子代理 id>.json`。
+///
+/// `id` 在这里统一 trim + 转义，保证「读」和「写」永远落在同一个文件上。
+fn path(chat: &str, id: &str) -> String {
+    format!("{DIR}/{}.{}.json", chat_prefix(chat), file_key(id.trim()))
+}
+
+fn store(chat: &str, id: &str) -> JsonStore {
+    JsonStore::new(path(chat, id))
 }
 
 fn empty_doc() -> Value {
     json!({ "memory": "", "usage": {}, "messages": [] })
 }
 
-/// 读取子代理文件；缺失返回空结构，损坏则备份后返回空结构。
-fn load_doc(chat: &str, id: &str) -> Value {
-    let file = path(chat, id);
-    let mut doc = match crate::util::read_json_file(&file) {
-        Ok(doc) if doc.is_object() => doc,
-        _ => {
-            // 文件存在却解析失败：先备份，避免被覆盖
-            if fs::metadata(&file).is_ok() {
-                let backup = format!("{file}.corrupt");
-                if let Err(e) = fs::rename(&file, &backup) {
-                    log::warn("subagent", format!("备份损坏的子代理文件失败：{e}"));
-                }
-            }
-            empty_doc()
-        }
-    };
+/// 补全字段默认值。
+fn normalize_doc(mut doc: Value) -> Value {
     if !doc["messages"].is_array() {
         doc["messages"] = json!([]);
     }
@@ -87,13 +76,30 @@ fn load_doc(chat: &str, id: &str) -> Value {
     doc
 }
 
+/// 只读路径（status / list）用：读不出来就按空结构处理，不产生写副作用。
+fn read_doc(chat: &str, id: &str) -> Value {
+    match store(chat, id).read() {
+        Ok(Some(doc)) => normalize_doc(doc),
+        Ok(None) => empty_doc(),
+        Err(e) => {
+            log::warn("subagent", format!("读取子代理文件失败：{e}"));
+            empty_doc()
+        }
+    }
+}
+
+/// 写入前读取：IO 错误必须上抛，否则会用空文档覆盖掉真实历史。
+fn load_doc(chat: &str, id: &str) -> Result<Value> {
+    Ok(normalize_doc(store(chat, id).read_or(empty_doc)?))
+}
+
 /// 原子写入子代理文件。
 fn store_doc(chat: &str, id: &str, doc: &Value) -> Result<()> {
-    crate::util::write_json_atomic(&path(chat, id), doc)
+    store(chat, id).write(doc)
 }
 
 fn load_messages(chat: &str, id: &str) -> Vec<Value> {
-    load_doc(chat, id)["messages"]
+    read_doc(chat, id)["messages"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -101,7 +107,7 @@ fn load_messages(chat: &str, id: &str) -> Vec<Value> {
 
 /// 长期记忆（压缩后的历史摘要）。
 fn memory(chat: &str, id: &str) -> String {
-    load_doc(chat, id)["memory"]
+    read_doc(chat, id)["memory"]
         .as_str()
         .unwrap_or_default()
         .to_string()
@@ -109,15 +115,22 @@ fn memory(chat: &str, id: &str) -> String {
 
 /// 最近一次请求的总 token 数。
 fn usage_total(chat: &str, id: &str) -> u64 {
-    load_doc(chat, id)["usage"]["total_tokens"]
+    read_doc(chat, id)["usage"]["total_tokens"]
         .as_u64()
         .unwrap_or(0)
 }
 
-/// 保存历史（去掉首条 system），保留记忆与 usage。
+/// 保存历史（去掉 system 消息），保留记忆与 usage。
 fn save_messages(chat: &str, id: &str, messages: &[Value]) -> Result<()> {
-    let mut doc = load_doc(chat, id);
-    doc["messages"] = json!(messages.get(1..).unwrap_or_default());
+    let mut doc = load_doc(chat, id)?;
+    // 按 role 过滤而不是砍首条：调用方传入的列表可能不含 system
+    doc["messages"] = json!(
+        messages
+            .iter()
+            .filter(|message| message["role"].as_str() != Some("system"))
+            .cloned()
+            .collect::<Vec<_>>()
+    );
     store_doc(chat, id, &doc)
 }
 
@@ -125,57 +138,98 @@ fn record_usage(chat: &str, id: &str, usage: &Value) -> Result<()> {
     if !usage.is_object() {
         return Ok(());
     }
-    let mut doc = load_doc(chat, id);
+    let mut doc = load_doc(chat, id)?;
     doc["usage"] = usage.clone();
     store_doc(chat, id, &doc)
 }
 
-/// 压缩一段消息：摘要写入 `memory`，消息只留最后一条用户消息，返回保留的消息。
-async fn compact_messages(
-    chat: &str,
-    id: &str,
-    messages: &[Value],
-    keep: Vec<Value>,
-) -> Result<Vec<Value>> {
-    let summary = compact::summarize(&memory(chat, id), messages).await?;
-
-    let mut doc = load_doc(chat, id);
-    doc["memory"] = json!(summary);
-    doc["messages"] = json!(keep);
-    // 压缩后上下文已重建，旧的 usage 不再代表当前大小，留着会反复触发压缩
-    doc["usage"] = json!({});
-    store_doc(chat, id, &doc)?;
-
-    Ok(keep)
-}
-
-/// 压缩子代理全部历史（新回合开始前调用）。
-async fn compact_context(chat: &str, id: &str) -> Result<(usize, usize)> {
-    let messages = load_messages(chat, id);
-    let keep = compact::keep_last_user(&messages);
-    let keep = compact_messages(chat, id, &messages, keep).await?;
-    Ok((messages.len(), keep.len()))
-}
-
-/// 手动压缩（`op_subagent compact` 用）。
-pub async fn compact_now(chat: &str, id: &str) -> Result<(usize, usize)> {
-    compact_context(chat, id).await
-}
-
-/// 轮间压缩后在保留区前插入的提示：让消息序列以 user 开头，
-/// 同时提醒模型更早的进展已经写进 system prompt 里的历史记忆。
-const COMPACT_NOTICE: &str =
-    "（更早的对话已压缩进历史记忆，沿用已有进度继续，不要重复已完成的操作）";
-
-/// 轮间压缩后至少能丢掉的上下文占比（百分比）。
+/// 压缩前归档完整上下文：`messages/subagent/archive/<chat>/<id>/<时间戳>.json`。
 ///
-/// 一直调用工具时每轮都能丢掉一轮旧工具调用，但如果可丢的部分很小，
-/// 压缩换来的空间不如一次摘要请求的代价，跳过本轮等历史再长一点。
-const MIN_COMPACT_PERCENT: usize = 25;
+/// 与主会话一致：压缩会丢掉旧消息，留一份完整快照便于回溯。
+fn archive_context(chat: &str, id: &str, doc: &Value, summary: &str) -> Result<()> {
+    let dir = format!("{DIR}/archive/{}", chat_prefix(chat));
+    fs::create_dir_all(&dir)?;
+    let at = now();
+    // 加随机后缀：同一秒内两次压缩不会互相覆盖
+    let file = format!(
+        "{dir}/{}.{at}-{:08x}.json",
+        file_key(id.trim()),
+        fastrand::u32(..)
+    );
+    let snapshot = json!({
+        "archived_at": at,
+        "memory": doc["memory"].clone(),
+        "summary": summary,
+        "messages": doc["messages"].clone(),
+    });
+    JsonStore::new(file).write(&snapshot)?;
+    // 每个子代理各自保留最近 ARCHIVE_KEEP 份（按文件名里的时间戳排序）
+    session::prune_archive(&dir, session::ARCHIVE_KEEP * 5);
+    Ok(())
+}
 
-/// 消息在 prompt 里的大致体积（按 JSON 字符数计）。
-fn json_chars(value: &Value) -> usize {
-    value.to_string().chars().count()
+/// 子代理作为压缩目标：主会话与它只差「数据在哪、system 怎么建」。
+struct SubTarget<'a> {
+    chat: &'a str,
+    id: &'a str,
+}
+
+impl compact::Target for SubTarget<'_> {
+    fn label(&self) -> String {
+        format!("{} 子代理 {}", log::chat(self.chat), self.id)
+    }
+
+    fn window(&self) -> u64 {
+        effective_window(self.chat, self.id)
+    }
+
+    fn memory(&self) -> String {
+        memory(self.chat, self.id)
+    }
+
+    fn messages(&self) -> Result<Vec<Value>> {
+        Ok(load_doc(self.chat, self.id)?["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn usage_total(&self) -> u64 {
+        usage_total(self.chat, self.id)
+    }
+
+    fn system(&self) -> Value {
+        json!({ "role": "system", "content": system_prompt(self.chat, self.id) })
+    }
+
+    fn save_compact(&self, summary: &str, messages: &[Value]) -> Result<()> {
+        let mut doc = load_doc(self.chat, self.id)?;
+        // 归档失败就不覆盖历史：宁可不压缩，也不能让完整上下文凭空消失
+        archive_context(self.chat, self.id, &doc, summary)?;
+        doc["memory"] = json!(summary);
+        doc["messages"] = json!(messages);
+        // 压缩后上下文已重建，旧的 usage 不再代表当前大小，留着会反复触发压缩
+        doc["usage"] = json!({});
+        store_doc(self.chat, self.id, &doc)
+    }
+
+    fn save_trim(&self, messages: &[Value]) -> Result<()> {
+        let mut doc = load_doc(self.chat, self.id)?;
+        archive_context(self.chat, self.id, &doc, "（压缩失败，硬裁历史）")?;
+        doc["messages"] = json!(messages);
+        doc["usage"] = json!({});
+        store_doc(self.chat, self.id, &doc)
+    }
+}
+
+/// 手动压缩（`op_subagent compact` 用），返回 `(压缩前条数, 压缩后条数)`。
+///
+/// 取同一把 id 锁：压缩会整体替换消息列表，和正在跑的轮次并发写会互相覆盖。
+pub async fn compact_now(chat: &str, id: &str) -> Result<(usize, usize)> {
+    let lock = lock_for(chat, id).await;
+    let _guard = lock.lock_owned().await;
+    let report = compact::compress(&SubTarget { chat, id }).await?;
+    Ok((report.before_messages, report.after_messages))
 }
 
 /// 轮间钩子：一个回合里连续跑工具时，用量超阈值就地压缩。
@@ -185,79 +239,50 @@ async fn round_compact(
     messages: Vec<Value>,
     usage: Value,
 ) -> Option<Vec<Value>> {
-    let limit = effective_context_window(chat, id);
-    if limit == 0 {
-        return None;
-    }
-    let used = usage["total_tokens"].as_u64().unwrap_or(0);
-    if used <= limit {
-        return None;
-    }
-
-    let history = messages.get(1..).unwrap_or_default().to_vec();
-
-    // 保住最近的工具调用与结果，避免模型重复执行有副作用的工具
-    let keep = compact::keep_recent_turns(&history, 1);
-    if keep.is_empty() || keep.len() >= history.len() {
-        // 历史里还没有可丢掉的旧工具轮，等下一轮再说
-        return None;
-    }
-
-    // 可丢掉的旧内容占比太低时跳过，避免每轮工具都花一次摘要请求
-    let keep_chars: usize = keep.iter().map(json_chars).sum();
-    let total_chars: usize = messages.iter().map(json_chars).sum();
-    if total_chars > 0 && keep_chars * 100 > total_chars * (100 - MIN_COMPACT_PERCENT) {
-        log::info(
-            "subagent",
-            format!(
-                "子代理 {id} 用量 {used} 超过阈值 {limit}，但可丢掉的旧内容不足 {MIN_COMPACT_PERCENT}%，本轮跳过压缩"
-            ),
-        );
-        return None;
-    }
-
-    match compact_messages(chat, id, &history, keep).await {
-        Ok(keep) => {
-            log::info(
-                "subagent",
-                format!(
-                    "{} 子代理 {id} 轮间压缩：{} 条 → {} 条（用量 {used} > 阈值 {limit}）",
-                    log::chat(chat),
-                    history.len(),
-                    keep.len()
-                ),
-            );
-            // system prompt 里带的是压缩前的记忆，压缩后必须重建，
-            // 否则新摘要要等下一次 `subagent` 调用才生效
-            let mut next = vec![json!({ "role": "system", "content": system_prompt(chat, id) })];
-            next.push(json!({ "role": "user", "content": COMPACT_NOTICE }));
-            next.extend(keep);
-            Some(next)
-        }
-        Err(e) => {
-            log::warn("subagent", format!("子代理 {id} 轮间压缩失败：{e}"));
-            None
-        }
-    }
+    compact::between_rounds(&SubTarget { chat, id }, &messages, &usage).await
 }
 
 /// 子代理生效的上下文压缩阈值：
-/// 自己设置的值 > 配置里的 `subagent_context_window` > 全局 `context_window`。
-pub fn effective_context_window(chat: &str, id: &str) -> u64 {
-    let own = load_doc(chat, id)["context_window"].as_u64().unwrap_or(0);
+/// 自己设置的值 > 本话题阈值 > 配置里的 `subagent_context_window` > 全局 `context_window`。
+fn effective_window(chat: &str, id: &str) -> u64 {
+    let own = read_doc(chat, id)["context_window"].as_u64().unwrap_or(0);
     if own > 0 {
         return own;
+    }
+    // 话题级阈值优先于全局配置：本话题已经把窗口调小，子代理也按同一标准压
+    let chat_window = session::context_window(chat);
+    if chat_window > 0 {
+        return chat_window;
     }
     match ModelConfig::load() {
         Ok(cfg) if cfg.subagent_context_window > 0 => cfg.subagent_context_window,
         Ok(cfg) => cfg.context_window,
-        Err(_) => 0,
+        // 配置读不出来时按默认值继续：返回 0 会静默关掉自动压缩
+        Err(e) => {
+            log::error(
+                "subagent",
+                format!("读取模型配置失败，沿用默认上下文窗口：{e}"),
+            );
+            crate::config::DEFAULT_CONTEXT_WINDOW
+        }
     }
 }
 
 /// 设置子代理自己的上下文阈值，`0` 表示恢复默认；返回生效值。
-pub fn set_context_window(chat: &str, id: &str, value: u64) -> Result<u64> {
-    let mut doc = load_doc(chat, id);
+///
+/// 同样要持 id 锁：读改写整份文件，不能和运行中的轮次并发。
+pub async fn set_context_window(chat: &str, id: &str, value: u64) -> Result<u64> {
+    // 上界与主会话一致：设成天文数字等于永久关掉自动压缩，
+    // 之后每次请求都会超窗失败
+    if value > session::MAX_CONTEXT_WINDOW {
+        return Err(anyhow::anyhow!(
+            "上下文阈值过大（{value} > {} tokens）",
+            session::MAX_CONTEXT_WINDOW
+        ));
+    }
+    let lock = lock_for(chat, id).await;
+    let _guard = lock.lock_owned().await;
+    let mut doc = load_doc(chat, id)?;
     if value == 0 {
         if let Some(map) = doc.as_object_mut() {
             map.remove("context_window");
@@ -266,21 +291,13 @@ pub fn set_context_window(chat: &str, id: &str, value: u64) -> Result<u64> {
         doc["context_window"] = json!(value);
     }
     store_doc(chat, id, &doc)?;
-    Ok(effective_context_window(chat, id))
+    Ok(effective_window(chat, id))
 }
 
-/// 超过上下文阈值时先压缩（同一个 id 已串行，不会并发压缩）。
+/// 新回合开始前检查：上下文超窗就压缩，摘要失败则硬裁。
 async fn maybe_compact(chat: &str, id: &str) {
-    let limit = effective_context_window(chat, id);
-    if limit == 0 || usage_total(chat, id) <= limit {
-        return;
-    }
-    match compact_context(chat, id).await {
-        Ok((before, after)) => log::info(
-            "subagent",
-            format!("子代理 {id} 已压缩上下文：{before} 条消息 -> {after} 条（阈值 {limit}）"),
-        ),
-        Err(e) => log::warn("subagent", format!("子代理 {id} 自动压缩失败：{e}")),
+    if let Err(e) = compact::prepare(&SubTarget { chat, id }).await {
+        log::error("subagent", format!("子代理 {id} 前置压缩失败：{e}"));
     }
 }
 
@@ -289,42 +306,126 @@ pub fn latest(chat: &str, id: &str) -> Option<String> {
     load_messages(chat, id)
         .iter()
         .rev()
-        .find(|m| m["role"] == "assistant")
-        .and_then(|m| m["content"].as_str())
-        .map(str::to_string)
-        .filter(|text| !text.is_empty())
+        .filter(|m| m["role"].as_str() == Some("assistant"))
+        .find_map(|m| {
+            m["content"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        })
 }
 
-/// 正在运行的子代理（只存中止句柄）。
+/// 正在运行的子代理。
 struct Running {
     abort: tokio::task::AbortHandle,
+    /// 任务是否还活着：任务 future 被 abort 丢弃时由 `AliveGuard` 置 false
+    alive: Arc<AtomicBool>,
+}
+
+/// 任务退出（正常结束或被 abort 丢弃）时把存活标志置 false。
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 清理已结束的运行条目（abort 不会执行任务尾部，只能靠存活标志判断）。
+async fn prune_running() {
+    RUNNING
+        .lock()
+        .await
+        .retain(|_, running| running.alive.load(Ordering::SeqCst));
+}
+
+fn alive(running: &Running) -> bool {
+    running.alive.load(Ordering::SeqCst)
 }
 
 /// 正在运行的子代理（`chat|id` → 句柄），供 `op_subagent` 结束运行。
 static RUNNING: Lazy<Mutex<HashMap<String, Running>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn running_key(chat: &str, id: &str) -> String {
-    format!("{chat}|{}", id.trim())
+    // 与文件名用同一套规范化：`a/b` 和 `a_b` 落到同一个文件，也必须共用一把锁
+    format!("{chat}|{}", file_key(id.trim()))
 }
 
 /// 子代理是否正在运行。
 pub async fn is_running(chat: &str, id: &str) -> bool {
-    RUNNING.lock().await.contains_key(&running_key(chat, id))
+    let key = running_key(chat, id);
+    let mut running = RUNNING.lock().await;
+    match running.get(&key) {
+        Some(entry) if alive(entry) => true,
+        Some(_) => {
+            // 已结束但还没清理的条目：顺手删掉，避免 status 永远显示「运行中」
+            running.remove(&key);
+            false
+        }
+        None => false,
+    }
 }
 
-/// 结束正在运行的子代理并等它真正退出，返回是否真的有在运行。
-pub async fn kill(chat: &str, id: &str) -> bool {
+/// `kill` 的结果：区分「本来没在跑」「已退出」「还没退干净」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Killed {
+    /// 没有在运行的条目。
+    NotRunning,
+    /// 已结束并释放锁，可以安全删文件。
+    Done,
+    /// 已发出中止信号，但等 1 秒后任务仍未退出（可能卡在同步阻塞里）。
+    Pending,
+}
+
+/// 结束正在运行的子代理并等它真正退出。
+pub async fn kill(chat: &str, id: &str) -> Killed {
     let Some(running) = RUNNING.lock().await.remove(&running_key(chat, id)) else {
-        return false;
+        return Killed::NotRunning;
     };
     running.abort.abort();
-    // abort 只是标记丢弃，任务不会执行任何收尾代码；等一小会让它真正退出
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    true
+    // abort 只在下一个 await 点生效：等存活标志落下再返回，
+    // 否则 clear 删完文件后，旧任务仍可能把它写回来
+    for _ in 0..50 {
+        if !alive(&running) {
+            return Killed::Done;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    log::warn(
+        "subagent",
+        format!("{} 子代理 {id} 中止后 1s 仍未退出", log::chat(chat)),
+    );
+    Killed::Pending
+}
+
+/// 结束某会话下所有正在运行的子代理（`/clear`、`/new` 前调用），返回已退出的个数。
+///
+/// 不清的话，话题被清空后它们仍在后台跑工具、写文件，
+/// 而且下一轮 `save_messages` 会把刚删掉的子代理文件重新建出来。
+pub async fn kill_chat(chat: &str) -> usize {
+    let prefix = format!("{chat}|");
+    let ids: Vec<String> = RUNNING
+        .lock()
+        .await
+        .keys()
+        .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+        .collect();
+    let mut killed = 0;
+    for id in ids {
+        if kill(chat, &id).await == Killed::Done {
+            killed += 1;
+        }
+    }
+    killed
 }
 
 /// 删除子代理的对话文件，返回文件是否存在过。
-pub fn remove(chat: &str, id: &str) -> Result<bool> {
+///
+/// 必须持同一把 id 锁：还有 `run` 卡在锁上等的时候，
+/// 它拿到锁就会 `save_messages` 把刚删掉的文件重建回来。
+pub async fn remove(chat: &str, id: &str) -> Result<bool> {
+    let lock = lock_for(chat, id).await;
+    let _guard = lock.lock_owned().await;
     match fs::remove_file(path(chat, id)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -335,13 +436,13 @@ pub fn remove(chat: &str, id: &str) -> Result<bool> {
 /// 子代理状态：是否在运行、消息数、记忆字数、用量、最后活动时间。
 pub async fn status(chat: &str, id: &str) -> String {
     let id = id.trim();
-    let running = RUNNING.lock().await.contains_key(&running_key(chat, id));
+    let running = is_running(chat, id).await;
     let file = path(chat, id);
     let exists = fs::metadata(&file).is_ok();
     if !exists && !running {
         return format!("🤖 子代理 {id}：无记录（未运行，也没有对话文件）");
     }
-    let doc = load_doc(chat, id);
+    let doc = read_doc(chat, id);
     let messages = doc["messages"].as_array().map_or(0, |list| list.len());
     let memory = doc["memory"].as_str().unwrap_or_default().chars().count();
     let usage = doc["usage"]["total_tokens"].as_u64().unwrap_or(0);
@@ -364,15 +465,12 @@ pub async fn status(chat: &str, id: &str) -> String {
 
 /// 列出本会话的全部子代理及其状态。
 pub async fn list(chat: &str) -> String {
-    let mut prefix = chat.replace(':', ".");
-    if !prefix.contains('.') {
-        prefix.push_str(".0");
-    }
-    let prefix = format!("{prefix}.");
+    let prefix = format!("{}.", chat_prefix(chat));
     let Ok(dir) = fs::read_dir(DIR) else {
         return "📋 本会话还没有子代理".to_string();
     };
 
+    prune_running().await;
     let running: Vec<String> = RUNNING.lock().await.keys().cloned().collect();
     let mut rows: Vec<(String, bool, usize, u64, String)> = Vec::new();
     for entry in dir.flatten() {
@@ -385,7 +483,7 @@ pub async fn list(chat: &str) -> String {
         };
         let id = id.to_string();
         let is_running = running.contains(&running_key(chat, &id));
-        let doc = load_doc(chat, &id);
+        let doc = read_doc(chat, &id);
         let messages = doc["messages"].as_array().map_or(0, |l| l.len());
         let usage = doc["usage"]["total_tokens"].as_u64().unwrap_or(0);
         let last = entry
@@ -426,7 +524,7 @@ static LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 async fn lock_for(chat: &str, id: &str) -> Arc<Mutex<()>> {
-    let key = format!("{chat}|{id}");
+    let key = running_key(chat, id);
     let mut locks = LOCKS.lock().await;
     locks
         .entry(key)
@@ -452,23 +550,17 @@ fn system_prompt(chat: &str, id: &str) -> String {
 
 /// 执行一次子代理调用，返回给主代理的文本。
 ///
-/// - `get_msg` 为 true：只返回该子代理最新一条消息，忽略 `content`
-/// - 否则：把 `content` 作为用户消息追加，跑完整对话循环后返回本轮结论
-pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait: bool) -> String {
+/// 把 `content` 作为用户消息追加，跑完整对话循环后返回本轮结论；
+/// 只读最新消息走 `op_subagent get_msg`，不经过这里。
+pub async fn run(ctx: &ToolContext, id: &str, content: &str, wait: bool) -> String {
     let id = id.trim();
     if id.is_empty() {
         return "❌ id 不能为空".to_string();
     }
 
     let chat = ctx.chat_id.as_str();
-
-    // 取回最新消息只读文件，不参与串行锁，任何情况下都能立刻返回
-    if get_msg {
-        return match latest(chat, id) {
-            Some(text) => text,
-            None => "子代理暂无可返回的消息".to_string(),
-        };
-    }
+    // 顺手清掉上一轮 abort/结束留下的运行条目
+    prune_running().await;
 
     let content = content.trim();
     if content.is_empty() {
@@ -483,17 +575,20 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     let guard = if wait {
         tokio::select! {
             guard = lock.lock_owned() => guard,
-            _ = tokio::time::sleep(Duration::from_secs(WAIT_TIMEOUT_SECS)) => {
-                return not_waiting(id, wait);
+            _ = tokio::time::sleep(Duration::from_secs(LOCK_WAIT_SECS)) => {
+                // 没有排队机制：明确告诉主代理本次消息没有提交，别让它以为已经投递
+                return format!(
+                    "⏱ 子代理 {id} 正在运行，等了 {LOCK_WAIT_SECS}s 仍没空出，本次消息未提交。稍后重试，或改用 wait=false"
+                );
             }
             _ = token.cancelled() => {
-                return hint("🛑", id, "已停止等待，仍在后台运行");
+                return format!("🛑 子代理 {id} 正在运行，本次消息未提交（已停止等待）");
             }
         }
     } else {
         match lock.try_lock_owned() {
             Ok(guard) => guard,
-            Err(_) => return not_waiting(id, wait),
+            Err(_) => return hint("🔀", id, "已在后台运行（未等待）"),
         }
     };
 
@@ -504,7 +599,8 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     messages.extend(history);
     messages.push(json!({ "role": "user", "content": content }));
 
-    let mut request = match ChatRequest::from_messages(messages) {
+    let window = effective_window(chat, id);
+    let mut request = match ChatRequest::from_messages(messages, window) {
         Ok(request) => request,
         Err(e) => return format!("❌ 子代理启动失败: {e}"),
     };
@@ -517,13 +613,17 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
         move |messages: &[Value]| save_messages(&save_chat, &save_id, messages)
     };
 
-    // 子代理跑在独立任务里：前台只等 timeout 秒或取消信号，超时/`/stop`
-    // 都不中断它，而是放手让它继续在后台跑（结果随时可用 `get_msg` 取回）。
+    // 子代理跑在独立任务里：前台一直等到出结果；`wait=false` 立即返回，
+    // `/stop` 打断前台等待但不中断任务，让它继续在后台跑（结果随时可用 `get_msg` 取回）。
     let key = running_key(chat, id);
-    let done_key = key.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let task_alive = alive.clone();
     let hook_chat = chat.to_string();
     let hook_id = id.to_string();
     let mut handle = Box::pin(tokio::spawn(async move {
+        // 任务 future 被 abort 丢弃时，这个守卫会把存活标志置 false，
+        // kill 据此等待任务真正退出
+        let _alive = AliveGuard(task_alive);
         let _guard = guard;
         // 轮间钩子：让长任务在一个回合内也能按需压缩
         let hook = move |messages: Vec<Value>, usage: Value| {
@@ -535,10 +635,14 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
                 >
         };
         let result = run_loop(&sub_ctx, request, None, &on_save, Some(&hook)).await;
-        if let Ok(LoopResult { usage, .. }) = &result {
+        // 压缩过的这一段 usage 是压缩前的大小，写回去会让下次调用白压一遍
+        if let Ok(LoopResult {
+            usage, compacted, ..
+        }) = &result
+            && !*compacted
+        {
             let _ = record_usage(&usage_chat, &usage_id, usage);
         }
-        RUNNING.lock().await.remove(&done_key);
         result
     }));
     // 登记到运行表，`op_subagent kill` 可随时结束它
@@ -546,6 +650,7 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
         key.clone(),
         Running {
             abort: handle.abort_handle(),
+            alive,
         },
     );
     // 任务可能在登记前就已结束（配置/网络错误）：清掉幽灵条目，
@@ -564,14 +669,9 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
         return hint("🔀", id, "已在后台运行");
     }
 
-    let mut cancelled = false;
     let joined = tokio::select! {
         joined = &mut handle => Some(joined),
-        _ = tokio::time::sleep(Duration::from_secs(WAIT_TIMEOUT_SECS)) => None,
-        _ = token.cancelled() => {
-            cancelled = true;
-            None
-        }
+        _ = token.cancelled() => None,
     };
 
     if let Some(joined) = joined {
@@ -593,24 +693,11 @@ pub async fn run(ctx: &ToolContext, id: &str, content: &str, get_msg: bool, wait
     log::info(
         "subagent",
         format!(
-            "{} 子代理 {id} {}，转入后台继续运行",
-            log::chat(chat),
-            if cancelled {
-                "被 /stop 中止前台等待".to_string()
-            } else {
-                format!("前台等待超过 {WAIT_TIMEOUT_SECS}s")
-            }
+            "{} 子代理 {id} 被 /stop 中止前台等待，转入后台继续运行",
+            log::chat(chat)
         ),
     );
-    if cancelled {
-        hint("🛑", id, "已停止等待，转后台继续运行")
-    } else {
-        hint(
-            "⏱",
-            id,
-            &format!("前台等 {WAIT_TIMEOUT_SECS}s 超时，转后台继续运行"),
-        )
-    }
+    hint("🛑", id, "已停止等待，转后台继续运行")
 }
 
 /// 没在前台拿到结果时的统一提示。
@@ -618,13 +705,4 @@ fn hint(icon: &str, id: &str, what: &str) -> String {
     format!(
         "{icon} 子代理 {id} {what}；用 op_subagent get_msg 取回，继续它就再用相同 id 调 subagent"
     )
-}
-
-/// 「没等到结果」的提示：区分没等（后台跑）与等超时。
-fn not_waiting(id: &str, wait: bool) -> String {
-    if wait {
-        hint("⏱", id, &format!("仍在运行（已等 {WAIT_TIMEOUT_SECS}s）"))
-    } else {
-        hint("🔀", id, "已在后台运行（未等待）")
-    }
 }

@@ -1,4 +1,5 @@
 mod channel;
+mod command_spec;
 mod config;
 mod core;
 mod log;
@@ -17,11 +18,61 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// 已经回复过 id 的白名单外用户：只提示一次，避免被刷屏限流。
+static REPLIED_OUTSIDERS: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// 后台发一条消息：分发循环不能等网络请求，
+/// 否则一个会话发送卡住（或队列满）会让所有会话都停摆。
+fn send_bg(channel: Arc<dyn Channel>, msg: OutboundMessage) {
+    tokio::spawn(async move {
+        if let Err(e) = channel.send(msg).await {
+            log::warn("tg", format!("发送消息失败：{e}"));
+        }
+    });
+}
+
+/// 解析斜杠指令名：`/status@mybot 参数` → `status`。
+///
+/// 用完整词匹配而不是 `starts_with`：否则 `/status2`、`/news` 会被当成指令吞掉，
+/// 既不回执也不进模型。
+fn command_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('/')?;
+    let name = rest.split_whitespace().next()?;
+    let name = name.split('@').next().unwrap_or_default();
+    (!name.is_empty()).then_some(name)
+}
+
+/// 去掉指令的 `@botname` 后缀：群组里从指令菜单点选时 Telegram 会自动带上它。
+///
+/// 下游用完整文本做精确比较（`/status`、`/compact`…），不归一化的话
+/// 带后缀的指令会被当成未知指令或普通消息。
+fn normalize_command(text: &str) -> String {
+    let Some(rest) = text.strip_prefix('/') else {
+        return text.to_string();
+    };
+    let (head, tail) = match rest.split_once(char::is_whitespace) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (rest, None),
+    };
+    let name = head.split('@').next().unwrap_or(head);
+    // 参数整体 trim：Telegram 客户端点选指令会带上尾随空格，
+    // 留下 "/stop " 这种形式会让下游的精确比较全部落空
+    match tail.map(str::trim).filter(|tail| !tail.is_empty()) {
+        Some(tail) => format!("/{name} {tail}"),
+        None => format!("/{name}"),
+    }
+}
+
 /// 一个会话正在运行的对话任务。
 struct RunningTask {
     handle: JoinHandle<()>,
     /// 对话进行中注入新消息的通道。
-    input: mpsc::Sender<String>,
+    ///
+    /// 用无界通道：分发循环里发消息不能 await（队列满时会卡住所有会话），
+    /// 而消息是由人发的，不存在把内存刷爆的风险。
+    input: mpsc::UnboundedSender<String>,
     /// 中止当前工具调用用的令牌（可替换）。
     cancel: Arc<Mutex<CancellationToken>>,
     /// 正在执行的工具数量。
@@ -47,7 +98,7 @@ async fn stop_tools(tasks: &HashMap<String, RunningTask>, chat_id: &str) -> &'st
 
 /// 为一个会话启动对话任务。
 fn spawn_task(channel: Arc<dyn Channel>, chat_id: String, content: String) -> RunningTask {
-    let (tx, rx_chat) = mpsc::channel::<String>(32);
+    let (tx, rx_chat) = mpsc::unbounded_channel::<String>();
     let cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let active = Arc::new(AtomicUsize::new(0));
 
@@ -73,7 +124,7 @@ fn spawn_task(channel: Arc<dyn Channel>, chat_id: String, content: String) -> Ru
             let _ = task_channel
                 .send(
                     OutboundMessage::text(task_chat_id, &format!("对话失败: {e}"))
-                        .kind(MsgKind::Error),
+                        .kind(MsgKind::Plain),
                 )
                 .await;
         }
@@ -107,19 +158,31 @@ async fn handle_msg(channel: Arc<dyn Channel>, mut rx: mpsc::Receiver<InboundMes
 
         // 白名单校验（服务消息、回调不回复，避免刷屏）
         if !channel.is_allowed(&msg.user_id) {
+            // 回调必须回一次，否则客户端按钮永远转圈（这条不涉及聊天内容）
+            if let Some(callback) = &msg.callback {
+                let _ = channel.ack(&callback.id, "").await;
+                continue;
+            }
             if msg.content.is_empty() {
                 continue;
             }
             log::warn("tg", format!("{chat} 白名单外用户 {} 被拒绝", msg.user_id));
-            let _ = channel
-                .send(
+            // 第一次告诉对方 id（方便加白名单），之后不再回复：
+            // 无节制回复陌生人会被刷屏限流，白名单用户一起遭殃
+            let first_time = REPLIED_OUTSIDERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(msg.user_id.clone());
+            if first_time {
+                send_bg(
+                    channel.clone(),
                     OutboundMessage::text(
                         chat_id,
                         &format!("不在白名单，您的id：\n      {}", msg.user_id),
                     )
-                    .kind(MsgKind::Error),
-                )
-                .await;
+                    .kind(MsgKind::Plain),
+                );
+            }
             continue;
         }
 
@@ -130,11 +193,19 @@ async fn handle_msg(channel: Arc<dyn Channel>, mut rx: mpsc::Receiver<InboundMes
             log::error("session", format!("记录话题标题失败：{e}"));
         }
 
-        // 按钮回调交给指令模块
-        if let Some(callback) = &msg.callback {
-            if let Err(e) = command::deal_callback(channel.clone(), &chat_id, callback).await {
-                log::error("cmd", format!("处理回调失败：{e}"));
-            }
+        // 按钮回调交给指令模块（也走后台：回调里可能要发消息，
+        // 不能在分发循环里等网络）
+        if let Some(callback) = msg.callback.clone() {
+            let channel = channel.clone();
+            let chat_id = chat_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = command::deal_callback(channel.clone(), &chat_id, &callback).await {
+                    log::error("cmd", format!("处理回调失败：{e}"));
+                    // 只在出错时兜底回应；正常路径各分支已各自 ack，
+                    // 重复回应会多打一次必然失败的 API 调用
+                    let _ = channel.ack(&callback.id, "").await;
+                }
+            });
             continue;
         }
 
@@ -143,66 +214,57 @@ async fn handle_msg(channel: Arc<dyn Channel>, mut rx: mpsc::Receiver<InboundMes
             continue;
         }
 
-        // 中止当前正在前台执行的工具调用；后台任务与对话本身不受影响
-        if msg.content == "/stop" {
-            let reply = stop_tools(&tasks, &chat_id).await;
-            log::info("cmd", format!("{chat} /stop {reply}"));
-            let _ = channel.send(OutboundMessage::text(chat_id, reply)).await;
-            continue;
-        }
+        // 指令统一按去掉 `@botname` 的形式判断与分发
+        let cmd_text = normalize_command(&msg.content);
+        let spec = command_name(&cmd_text).and_then(command_spec::find);
 
-        // /compact 与运行中的任务冲突：压缩结果会被任务保存的历史覆盖，直接丢弃
-        if msg.content == "/compact"
-            && tasks
-                .get(&chat_id)
-                .is_some_and(|task| !task.handle.is_finished())
-        {
-            log::warn("cmd", format!("{chat} 对话仍在输出，丢弃 /compact"));
-            let _ = channel
-                .send(OutboundMessage::text(
-                    chat_id,
-                    "⏳ 当前对话仍在输出，已忽略 /compact",
-                ))
-                .await;
-            continue;
-        }
+        if let Some(spec) = spec {
+            // 分发层自己处理的指令（目前只有 /stop）
+            if spec.in_dispatch {
+                let text = stop_tools(&tasks, &chat_id).await;
+                log::info("cmd", format!("{chat} /{} {text}", spec.name));
+                send_bg(channel.clone(), OutboundMessage::text(chat_id, text));
+                continue;
+            }
 
-        // 会重置/删除当前对话的指令，先停掉本会话任务，避免旧历史被写回覆盖。
-        // 话题模式下的 /new 是新建 Topic，不影响任何任务。
-        let reset_current = msg.content == "/clear"
-            || ((msg.content == "/new" || msg.content.starts_with("/new "))
-                && !chat_id.contains(':'));
-        if reset_current && let Some(task) = tasks.remove(&chat_id) {
-            log::info("cmd", format!("{chat} 重置对话，先中止运行中的任务"));
-            task.cancel.lock().await.cancel();
-            task.handle.abort();
-        }
+            // 需要空闲的指令：对话还在输出时直接拒绝，否则结果会被它覆盖
+            if spec.needs_idle
+                && tasks
+                    .get(&chat_id)
+                    .is_some_and(|task| !task.handle.is_finished())
+            {
+                log::warn("cmd", format!("{chat} 对话仍在输出，丢弃 /{}", spec.name));
+                send_bg(
+                    channel.clone(),
+                    OutboundMessage::text(
+                        chat_id,
+                        &format!("⏳ 当前对话仍在输出，已忽略 /{}", spec.name),
+                    ),
+                );
+                continue;
+            }
 
-        // 斜杠指令
-        if [
-            "/new",
-            "/clear",
-            "/compact",
-            "/restart",
-            "/status",
-            "/reasoning",
-            "/context",
-            "/extra",
-        ]
-        .iter()
-        .any(|cmd| msg.content.starts_with(cmd))
-        {
-            log::info("cmd", format!("{chat} {}", msg.content));
+            // 会重置/删除当前会话的指令：先停掉本会话任务，避免旧历史被写回覆盖。
+            // 话题模式下的 /new 是新建话题，不影响当前会话（见 Spec::resets_current）
+            if spec.resets_current(channel.is_topic(&chat_id))
+                && let Some(task) = tasks.remove(&chat_id)
+            {
+                log::info("cmd", format!("{chat} 重置对话，先中止运行中的任务"));
+                task.cancel.lock().await.cancel();
+                task.handle.abort();
+            }
+
+            log::info("cmd", format!("{chat} {cmd_text}"));
             let channel = channel.clone();
             let chat_id = chat_id.clone();
-            let cmd = msg.content.clone();
+            let cmd = cmd_text.clone();
             tokio::spawn(async move {
                 if let Err(e) = command::exec_cmd(channel.clone(), &chat_id, &cmd).await {
                     log::error("cmd", format!("{chat} 指令 {cmd} 失败：{e}"));
                     let _ = channel
                         .send(
                             OutboundMessage::text(chat_id, &format!("指令执行失败: {e}"))
-                                .kind(MsgKind::Error),
+                                .kind(MsgKind::Plain),
                         )
                         .await;
                 }
@@ -224,7 +286,10 @@ async fn handle_msg(channel: Arc<dyn Channel>, mut rx: mpsc::Receiver<InboundMes
             if !content.is_empty() {
                 content.push('\n');
             }
-            content.push_str(&format!("[{}]{}", file.kind, file.path));
+            // 路径来自文件名：去掉可能干扰结构的 `]`，并限制长度，
+            // 避免提示注入把文件名拼成伪指令
+            let safe_path: String = file.path.replace(']', "_").chars().take(200).collect();
+            content.push_str(&format!("[{}]{}", file.kind, safe_path));
             log::info("tg", format!("{chat} 附件 [{}]{}", file.kind, file.path));
         }
 
@@ -233,8 +298,15 @@ async fn handle_msg(channel: Arc<dyn Channel>, mut rx: mpsc::Receiver<InboundMes
                 "agent",
                 format!("{chat} 追加 {}", log::preview(&content, 80)),
             );
-            let _ = task.input.send(content).await;
-            continue;
+            // 任务可能刚好在这一刻结束（rx 已析构）：这时不能把消息丢掉，
+            // 它既不会进历史也不会得到回复，用户只会以为消息没发出去
+            if task.input.send(content.clone()).is_ok() {
+                continue;
+            }
+            log::warn(
+                "agent",
+                format!("{chat} 对话任务已结束，改为新建任务处理这条消息"),
+            );
         }
 
         log::info(
@@ -257,11 +329,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // 清理上次运行遗留的临时任务目录
-    let _ = std::fs::remove_dir_all("qfclawtask");
     std::fs::create_dir_all("workspace/")?;
     // 后续的相对路径（config / messages / workspace）都基于 workspace 目录
     std::env::set_current_dir("workspace/")?;
+    // 清理上次运行遗留的临时任务目录（exec 用的是 ../qfclawtask，
+    // 必须在 chdir 之后删，否则删错目录、真正残留的反而留着）
+    let _ = std::fs::remove_dir_all("../qfclawtask");
     // 附件目录：每次启动清空，避免长期堆积
     let _ = std::fs::remove_dir_all("files");
     std::fs::create_dir_all("files")?;
@@ -291,7 +364,7 @@ async fn main() -> anyhow::Result<()> {
         Ok(cfg) => Arc::new(cfg),
         Err(e) => {
             log::error("main", format!("初始化 Telegram 失败：{e}"));
-            return Ok(());
+            return Err(e);
         }
     };
 
@@ -311,5 +384,7 @@ async fn main() -> anyhow::Result<()> {
     let handle_messages = tokio::spawn(handle_msg(channel.clone(), rx));
 
     let _ = tokio::join!(handle_updates, handle_messages);
-    Ok(())
+    // 接收循环或消息循环结束都说明服务已经不能工作：
+    // 返回错误让进程以非 0 退出，交给 systemd 的 Restart=on-failure 拉起
+    anyhow::bail!("消息循环已结束")
 }

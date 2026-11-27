@@ -1,7 +1,6 @@
 {
   "config": {
     "reasoning": "enabled",
-    "stream": false,
     "files_base_url": "https://api.deepseek.com",
     "context_window": 800000
   },
