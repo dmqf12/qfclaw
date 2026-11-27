@@ -52,18 +52,18 @@ pub const SPECS: &[Spec] = &[
         in_dispatch: false,
     },
     Spec {
-        name: "stop",
-        desc: "🛑停止当前任务",
-        needs_idle: false,
-        resets_chat: false,
-        in_dispatch: true,
-    },
-    Spec {
         name: "context",
         desc: "📏设置上下文窗口",
         needs_idle: false,
         resets_chat: false,
         in_dispatch: false,
+    },
+    Spec {
+        name: "stop",
+        desc: "🛑停止当前任务",
+        needs_idle: false,
+        resets_chat: false,
+        in_dispatch: true,
     },
     Spec {
         name: "reasoning",
