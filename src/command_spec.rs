@@ -24,6 +24,20 @@ pub struct Spec {
 /// 全部指令，顺序即客户端菜单里的展示顺序。
 pub const SPECS: &[Spec] = &[
     Spec {
+        name: "new",
+        desc: "✅开启新对话",
+        needs_idle: false,
+        resets_chat: true,
+        in_dispatch: false,
+    },
+    Spec {
+        name: "clear",
+        desc: "🧹删除当前对话",
+        needs_idle: false,
+        resets_chat: true,
+        in_dispatch: false,
+    },
+    Spec {
         name: "status",
         desc: "📊查看当前状态",
         needs_idle: false,
@@ -31,9 +45,9 @@ pub const SPECS: &[Spec] = &[
         in_dispatch: false,
     },
     Spec {
-        name: "context",
-        desc: "📏设置上下文窗口",
-        needs_idle: false,
+        name: "compact",
+        desc: "🗜压缩上下文",
+        needs_idle: true,
         resets_chat: false,
         in_dispatch: false,
     },
@@ -45,9 +59,9 @@ pub const SPECS: &[Spec] = &[
         in_dispatch: true,
     },
     Spec {
-        name: "compact",
-        desc: "🗜压缩上下文",
-        needs_idle: true,
+        name: "context",
+        desc: "📏设置上下文窗口",
+        needs_idle: false,
         resets_chat: false,
         in_dispatch: false,
     },
@@ -63,20 +77,6 @@ pub const SPECS: &[Spec] = &[
         desc: "🧩开关 extra 提示词",
         needs_idle: false,
         resets_chat: false,
-        in_dispatch: false,
-    },
-    Spec {
-        name: "new",
-        desc: "✅开启新对话",
-        needs_idle: false,
-        resets_chat: true,
-        in_dispatch: false,
-    },
-    Spec {
-        name: "clear",
-        desc: "🧹删除当前对话",
-        needs_idle: false,
-        resets_chat: true,
         in_dispatch: false,
     },
     Spec {
