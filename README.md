@@ -34,7 +34,7 @@
 ├── files/                 # 用户发来的附件：图片/文件/动图/视频/音频/语音/贴纸（启动时清空）
 ├── workspace/             # 进程工作目录，工具的根目录
 │   └── SKILL.md           # 技能索引
-└── qfclawtask/            # exec 的临时执行目录（启动时清空）
+└── qfclawtask/            # exec 的临时执行目录（任务结束即删，启动时也会清空）
 ```
 
 ## 配置
@@ -57,15 +57,14 @@
 | `allow_user_id` | **必填**，允许使用机器人的 Telegram 用户 ID 列表，如 `[123456789, 987654321]`（白名单，其他人会被拒绝并回显其 ID；也兼容旧的单个数字写法） |
 | `base_url` | Bot API 地址，默认官方地址；自建网关可改 |
 
-Bot 菜单里的指令不通过配置文件下发，硬编码在 `src/channel/telegram.rs` 的 `COMMANDS` 常量里（顺序即客户端显示顺序）。
+Bot 菜单里的指令不通过配置文件下发，定义在 `src/command_spec.rs` 的 `SPECS` 表里（顺序即客户端显示顺序）。菜单下发、消息分发、指令实现都读同一张表。
 
 ### config/models.json
 
 ```json
 {
   "config": {
-    "reasoning": "enabled",
-    "stream": false
+    "reasoning": "enabled"
   },
   "deepseek": {
     "base_url": "https://api.deepseek.com/v1",
@@ -83,10 +82,9 @@ Bot 菜单里的指令不通过配置文件下发，硬编码在 `src/channel/te
 | `<模型名>.model_name` | 模型名 |
 | `<模型名>.token` | API Key |
 | `config.reasoning` | 推理模式：`enabled` / `adaptive` / `disabled`，由 `/reasoning` 按钮修改 |
-| `config.show_reasoning` | 由 `/reasoning` 按钮写入，当前版本未使用 |
+| `config.show_reasoning` | 由 `/reasoning` 按钮写入：`fold` 表示把推理过程折叠展示 |
 | `config.context_window` | 上下文压缩阈值（token），默认 `800000`。上次请求的 `usage.total_tokens` 超过它就自动压缩；可用 `/context` 修改 |
 | `config.subagent_context_window` | 子代理的上下文压缩阈值（token），默认 `0` 表示沿用 `context_window`；也可用 `op_subagent` 的 `context` 给单个子代理单独设置 |
-| `config.stream` | 预留，当前未使用 |
 
 ### 人设文件
 
@@ -126,9 +124,9 @@ journalctl --user -u qfclaw -f    # 查看日志
 
 | 指令 | 说明 |
 | --- | --- |
-| `/new [标题]` | 新建对话。话题模式下创建新 Topic；不支持话题时清空当前对话 |
+| `/new [标题]` | 新建对话。话题模式下创建新 Topic；普通会话直接清空当前对话（不发请求建话题） |
 | `/clear` | 删除当前对话：消息文件移到 `messages/clear/`，话题模式下一并删除该话题 |
-| `/compact` | 压缩上下文：把历史总结进 `memory`，消息列表只保留最后一条用户消息 |
+| `/compact` | 压缩上下文：把历史总结进 `memory`，消息只保留最近一轮，并在保留区前补一条压缩提示 |
 | `/status` | 显示话题标题与上下文用量 |
 | `/reasoning` | 选择推理模式（隐藏 / 折叠 / 关闭 / 适应） |
 | `/context [token数]` | 查看或设置上下文压缩阈值（默认弹按钮：10万 / 30万 / 50万 / 70万 / 90万 / 100万），也可 `/context 500000` 直接指定 |
@@ -155,10 +153,10 @@ journalctl --user -u qfclaw -f    # 查看日志
 
 - `messages` 不保存 system prompt，每次请求时重新拼接
 - `/clear` 会把当前会话文件移到 `messages/clear/`（同名时追加时间戳），话题模式下还会删除该话题；之后的对话从空白开始
-- 上下文压缩（自动或 `/compact`）会把压缩前的完整上下文归档到 `messages/archive/<会话键>/<时间戳>.json`，含压缩前的 `memory`、全部 `messages`、当次 `summary` 与 `usage`；压缩后会话文件本身仍只保留「历史记忆 + 最后一条用户消息」
+- 上下文压缩（自动或 `/compact`）会把压缩前的完整上下文归档到 `messages/archive/<会话键>/<时间戳>.json`，含压缩前的 `memory`、全部 `messages`、当次 `summary` 与 `usage`；压缩后会话文件本身只剩「历史记忆 + 最近一轮」
 - 写入为「临时文件 + rename」原子操作
 - 每个会话独立运行一个对话任务：A 话题生成中收到 B 话题的消息互不阻塞
-- 同一会话运行中收到新消息，会打断当前回复并把新消息合并进去重新请求
+- 同一会话运行中收到新消息，不会新起任务，而是注入当前任务、在下一轮请求前合并处理
 
 话题标题来自 Telegram 的 `forum_topic_created` / `forum_topic_edited` 服务消息；机器人不在线时创建的旧话题拿不到标题。
 
@@ -168,13 +166,13 @@ journalctl --user -u qfclaw -f    # 查看日志
 
 | 工具 | 说明 |
 | --- | --- |
-| `exec` | 执行 shell 命令。超时（默认 10s）后转入后台，返回任务 ID |
+| `exec` | 执行 shell 命令。超时（默认 10s，上限 6000s）后转入后台，返回任务 ID |
 | `op_task` | 查看后台任务输出（`check`）或终止任务（`kill`） |
 | `wait` | 等待指定秒数（`time`）后返回，`/stop` 可立即中断 |
 | `operate_file` | 读取（支持 offset/limit）、写入、删除文本文件 |
 | `edit_file` | 精确替换文件中的一段文本，`old_string` 必须唯一 |
 | `send_file` | 发送图片（≤10MB）/ 其他文件（≤50MB） |
-| `subagent` | 把自包含的子任务交给子代理独立完成，返回结论 |
+| `subagent` | 把自包含的子任务交给子代理，默认前台一直等到出结果 |
 | `op_subagent` | 查看/管理子代理：`list` 列出全部、`status` 查看状态、`context` 设置上下文阈值、`compact` 立即压缩历史、`get_msg` 拉最新消息、`kill` 结束运行、`clear` 删除对话文件 |
 | `view_image` | 查看本地或网络图片，图片内容进入上下文 |
 | `memory` | 管理长期记忆：`add` 添加并返回 id、`get` 按 id 或 `all` 读取、`delete` 删除。记忆存 `messages/memory/<会话键>.json`，**要等下次压缩上下文才并入 system prompt**（保证平时 system prompt 稳定、复用缓存） |
@@ -186,23 +184,23 @@ journalctl --user -u qfclaw -f    # 查看日志
 模型可以调用 `subagent` 工具把任务交给独立上下文的子代理：
 
 ```json
-{ "id": "research", "content": "调研 ...", "get_msg": false, "wait": true }
+{ "id": "research", "content": "调研 ...", "wait": true }
 ```
 
 | 参数 | 说明 |
 | --- | --- |
 | `id` | 子代理标识，相同 id 复用同一份上下文 |
 | `content` | 要发送的消息，**必须自包含**（子代理看不到主对话） |
-| `get_msg` | `true` 时只返回该子代理最新的一条消息，忽略 `content` |
-| `wait` | 是否在前台等结果，默认 `true`；为 `false` 时立即转后台（不中断任务），前台最多等 60s，超时同样转后台 |
+| `wait` | 是否在前台等结果，默认 `true`：一直等到出结果（没有超时）；为 `false` 时立即返回，任务在后台跑 |
 
 - 上下文存 `messages/subagent/<uid>.<topicid>.<子代理id>.json`（私聊 topicid 记为 `0`），结构同会话文件
 - 子代理按会话隔离：不同聊天/话题下的同名 id 互不影响
 - 子代理不向用户发消息，工具进度静默；`send_file` 不可用
 - 子代理内部不能再调用 `subagent`（禁止嵌套）
-- 上下文压缩有两道检查：每次被调用前检查一次；连续跑工具时**每轮工具结束后**也检查一次，超阈值就地压缩（长任务不会撑爆）
-- 同一 `id` 串行执行；`/stop` 或超时只会让它转入后台继续运行，不会中断任务
+- 上下文压缩有两道检查：每次被调用前检查一次；连续跑工具时**每轮工具结束后**也检查一次，超阈值就地压缩（长任务不会撑爆），压缩前的完整上下文归档到 `messages/subagent/archive/<会话>/`
+- 同一 `id` 串行执行；前台等待时 `/stop` 只打断等待，任务转入后台继续运行，不会中断任务
 - 转后台后可用 `op_subagent`：`list` 列出本会话全部子代理、`status` 看状态（运行中/空闲、消息数、记忆字数、上下文用量与百分比、最后活动时间）、`context` 单独设置该子代理的上下文压缩阈值、`get_msg` 取回结果、`kill` 结束运行、`clear` 删除对话文件
+- `kill` 若任务卡在同步阻塞里没来得及退出，会提示稍后再试；这种情况下 `clear` 会拒绝删除对话文件
 
 ## 图片查看
 
@@ -230,7 +228,7 @@ journalctl --user -u qfclaw -f    # 查看日志
 
 1. 把「已有 `memory` + 当前 `messages`」交给模型，用固定的压缩提示词生成摘要
 2. 摘要写入会话文件的 `memory` 字段（不限制长度）
-3. `messages` 只保留**最后一条用户消息**，其余全部清空
+3. `messages` 只保留**最近一轮**（有工具调用就保留该轮的工具调用与结果，否则保留最后一条用户消息），保留区前补一条「更早的对话已压缩」提示
 4. 之后的请求把 `memory` 拼到 system 提示词末尾（`## 历史记忆`）
 
 压缩请求本身不带系统提示词和工具定义，只使用压缩提示词。
